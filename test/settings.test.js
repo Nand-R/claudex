@@ -29,7 +29,7 @@ test("dashboard and sticky routing survive regeneration and upstream key hashing
   await writeFile(paths.proxyConfig, (await readFile(paths.proxyConfig, "utf8")).replace(key, hash));
   await writeProxyConfig(paths, manifest);
   assert.deepEqual(await readProxyOptions(paths.proxyConfig), {
-    dashboard: true, managementKey: hash, sessionAffinity: true, strategy: "fill-first", requestLog: false, tapPaused: false,
+    dashboard: true, managementKey: hash, sessionAffinity: true, strategy: "fill-first", requestLog: false, tapPaused: false, serverId: undefined,
   });
   assert.equal(await readProxyKey(paths.proxyConfig), proxyKey);
   assert.equal((await readProxySummary(paths.proxyConfig)).remoteManagementDisabled, true);

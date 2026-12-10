@@ -44,10 +44,12 @@ export async function verifyTap(paths, manifest) {
   await ensureDir(dirname(paths.tapSocket));
 }
 
-export function renderProxyConfig({ paths, manifest, port, proxyKey, dashboard = false, managementKey = "", sessionAffinity = false, strategy = "round-robin", requestLog = false, tapPaused = false }) {
+export function renderProxyConfig({ paths, manifest, port, proxyKey, dashboard = false, managementKey = "", sessionAffinity = false, strategy = "round-robin", requestLog = false, tapPaused = false, serverId }) {
   if (dashboard && !managementKey) throw new Error("dashboard requires a management key");
   if (!["round-robin", "fill-first"].includes(strategy)) throw new Error("unsupported routing strategy");
   const claudeCodeVersion = manifest.compatibility.claudeCode.tested.at(-1);
+  const server = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(serverId)
+    ? `\nserver:\n  server-id: ${serverId}\n` : "";
   return `# Managed by Claudex. Edit through the package, not in place.
 host: "127.0.0.1"
 port: ${Number(port)}
@@ -79,7 +81,7 @@ routing:
 
 claude-header-defaults:
   user-agent: ${yamlString(`claude-cli/${claudeCodeVersion} (external, cli)`)}
-${requestLog ? renderRequestLog(paths, !tapPaused) : ""}`;
+${requestLog ? renderRequestLog(paths, !tapPaused) : ""}${server}`;
 }
 
 // claudex-tap only copies traffic to the collector's socket and never changes
@@ -141,7 +143,7 @@ function yamlString(value) {
   return JSON.stringify(String(value));
 }
 
-// Preserve supported local choices, including the hash written by CLIProxyAPI at startup.
+// Preserve supported local choices and the key hash and server identity written by CLIProxyAPI.
 export async function readProxyOptions(path) {
   if (!(await exists(path))) return {};
   const text = await readFile(path, "utf8");
@@ -156,5 +158,6 @@ export async function readProxyOptions(path) {
     strategy: blockValue("routing", "strategy") ?? "round-robin",
     requestLog: blockValue("plugins", "socket") !== undefined,
     tapPaused: blockValue("plugins", "enabled") === "false",
+    serverId: blockValue("server", "server-id"),
   };
 }

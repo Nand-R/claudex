@@ -62,8 +62,11 @@ test("update checks compare actual binary and config without modifying them", as
   assert.equal(await readFile(paths.proxyConfig, "utf8"), beforeConfig);
   await writeProxyConfig(paths, manifest, { dashboard: true, managementKey: "$2a$10$test-hash", sessionAffinity: true });
   const hashedConfig = (await readFile(paths.proxyConfig, "utf8")).split("\n").filter((line) => line.trim()).join("\n");
-  await atomicWrite(paths.proxyConfig, hashedConfig);
+  const server = "server:\n  server-id: 1c3ba965-44ad-43c0-9f4f-4adbfa7fd851\n";
+  await atomicWrite(paths.proxyConfig, `${hashedConfig}\n${server}`);
   assert.equal((await checkUpdate(paths, manifest, { target })).configMatchesChannel, true);
+  await writeProxyConfig(paths, manifest, { sessionAffinity: false });
+  assert.ok((await readFile(paths.proxyConfig, "utf8")).endsWith(server));
 });
 
 test("invalid run names and unsafe check combinations fail before invoking Claude or setup", async (t) => {
