@@ -363,3 +363,25 @@ test("an enabled hub routes on start and logs only credential indexes", async (t
   await done;
   assert.deepEqual(lines, ["expiry routing: claude credential b -> priority 2", "expiry routing: claude credential a -> priority 1"]);
 });
+
+const codex = (index, primaryUsed, weeklyResetHours, options = {}) => ({
+  name: `codex-${index}.json`, auth_index: index, type: "codex", provider: "codex", id_token: { chatgpt_account_id: `account-${index}` },
+  quota: { observed_at: new Date(now.getTime() - 60_000).toISOString(), signals: {
+    "X-Codex-Primary-Used-Percent": String(primaryUsed), "X-Codex-Primary-Reset-At": String(now.getTime() / 1000 + 3600),
+    "X-Codex-Primary-Window-Minutes": "300", "X-Codex-Secondary-Used-Percent": "50",
+    "X-Codex-Secondary-Reset-At": String(now.getTime() / 1000 + weeklyResetHours * 3600), "X-Codex-Secondary-Window-Minutes": "10080",
+  } },
+  ...options,
+});
+
+test("an account with a used-up 5-hour window ranks after available ones, so credits are a last resort", async (t) => {
+  const { server, calls } = await fixture(t, [codex("plus", 100, 24, { priority: 2 }), codex("pro", 10, 120, { priority: 1 }),
+    weekly("five-hour-out", 24, "0.4", { quota: { ...weekly("x", 24).quota, signals: { ...weekly("x", 24).quota.signals, "Anthropic-Ratelimit-Unified-5h-Utilization": "1" } } }),
+    weekly("fresh", 72)]);
+  await server.routeByExpiry();
+  assert.deepEqual(priorityPatches(calls), [
+    { name: "claude-fresh.json", priority: 2 }, { name: "claude-five-hour-out.json", priority: 1 },
+    { name: "codex-pro.json", priority: 2 }, { name: "codex-plus.json", priority: 1 },
+  ]);
+  assert.equal(calls.filter((call) => call.path.endsWith("api-call")).length, 0, "recorded limit headers need no provider reads");
+});

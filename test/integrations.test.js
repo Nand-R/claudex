@@ -136,3 +136,27 @@ test("integration dispatch rejects unsupported targets before accessing configur
     await assert.rejects(integrate({}, {}, target), /integration target must be t3/);
   }
 });
+
+test("Codex integration routes through the proxy, keeps other settings, and is idempotent", async (t) => {
+  const root = await temporaryRoot(t);
+  const paths = resolvePaths({ env: { CLIPROXY_OAUTH_HOME: root }, home: root, platform: "linux" });
+  const { proxyKey } = await writeProxyConfig(paths, fixtureManifest(), { port: 18418 });
+  const configPath = join(root, "config.toml");
+  await writeFile(configPath, [
+    'model = "gpt-6.3-astra"', 'model_provider = "openai"', "",
+    "[model_providers.claudex]", 'base_url = "http://old"', "",
+    "[mcp_servers.keep]", 'command = "keep"', "",
+  ].join("\n"), { mode: 0o644 });
+
+  const [result] = await integrate(paths, fixtureManifest(), "codex", { path: configPath });
+  await integrate(paths, fixtureManifest(), "codex", { path: configPath });
+  const text = await readFile(configPath, "utf8");
+  assert.ok(result.backup);
+  if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+  assert.equal(text, [
+    'model_provider = "claudex"', 'model = "gpt-6.3-astra"', "",
+    "[mcp_servers.keep]", 'command = "keep"', "",
+    "[model_providers.claudex]", 'name = "Claudex"', 'base_url = "http://127.0.0.1:18418/v1"',
+    'wire_api = "responses"', "supports_websockets = true", `experimental_bearer_token = "${proxyKey}"`, "",
+  ].join("\n"));
+});

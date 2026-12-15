@@ -2,7 +2,7 @@ import { copyFile, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { atomicWrite, ensureDir, exists, readJson } from "./util.js";
 import { claudeEnvironment, writeClaudeWrapper } from "./wrapper.js";
-import { readProxyOptions, readQuotaHubConfig } from "./config.js";
+import { readProxyKey, readProxyOptions, readProxySummary, readQuotaHubConfig } from "./config.js";
 import { managementEndpoint } from "./hub.js";
 
 const legacyModelOverrides = new Set([
@@ -27,8 +27,38 @@ const retiredModels = new Map([
 ]);
 
 export async function integrate(paths, manifest, target, { path, home = paths.userHome, includeHub = false, removeHub = false } = {}) {
-  if (target !== "t3") throw new Error("integration target must be t3");
+  if (target === "codex") return [await integrateCodex(paths, path ?? join(home, ".codex", "config.toml"))];
+  if (target !== "t3") throw new Error("integration target must be t3 or codex");
   return [await integrateT3(paths, manifest, path ?? join(home, ".t3", "userdata", "settings.json"), { includeHub, removeHub })];
+}
+
+// Sends Codex (CLI and T3's app-server) through the proxy, so every Codex account
+// in the pool serves it and an exhausted one fails over like a Claude account.
+export async function integrateCodex(paths, configPath) {
+  const summary = await readProxySummary(paths.proxyConfig);
+  const provider = [
+    "[model_providers.claudex]",
+    'name = "Claudex"',
+    `base_url = ${JSON.stringify(`http://${summary.host}:${summary.port}/v1`)}`,
+    'wire_api = "responses"',
+    "supports_websockets = true",
+    `experimental_bearer_token = ${JSON.stringify(await readProxyKey(paths.proxyConfig))}`,
+  ];
+  const text = await exists(configPath) ? await readFile(configPath, "utf8") : "";
+  const lines = text.split("\n");
+  const firstTable = lines.findIndex((line) => /^\s*\[/.test(line));
+  const top = (firstTable < 0 ? lines : lines.slice(0, firstTable)).filter((line) => !/^\s*model_provider\s*=/.test(line));
+  const tables = [];
+  let ours = false;
+  for (const line of firstTable < 0 ? [] : lines.slice(firstTable)) {
+    if (/^\s*\[/.test(line)) ours = /^\s*\[\s*model_providers\.claudex\s*\]/.test(line);
+    if (!ours) tables.push(line);
+  }
+  const body = [...top, ...tables].join("\n").trim();
+  const next = `model_provider = "claudex"\n${body ? `${body}\n\n` : ""}${provider.join("\n")}\n`;
+  const backup = await exists(configPath) ? await backupFile(paths, configPath) : undefined;
+  await atomicWrite(configPath, next, 0o600);
+  return { target: "codex", path: configPath, backup };
 }
 
 export async function integrateT3(paths, manifest, configPath, { includeHub = false, removeHub = false } = {}) {
@@ -129,6 +159,13 @@ async function loadExistingConfig(path, product) {
 
 async function backupAndWrite(paths, path, value, outputMode) {
   const metadata = await stat(path);
+  const backup = await backupFile(paths, path);
+  await atomicWrite(path, `${JSON.stringify(value, null, 2)}\n`, outputMode ?? (metadata.mode & 0o777));
+  return backup;
+}
+
+async function backupFile(paths, path) {
+  const metadata = await stat(path);
   const suffix = new Date().toISOString().replaceAll(/[:.]/g, "-");
   const directory = join(paths.backupsDir, basename(dirname(path)));
   await ensureDir(directory);
@@ -138,6 +175,5 @@ async function backupAndWrite(paths, path, value, outputMode) {
     const { chmod } = await import("node:fs/promises");
     await chmod(backup, metadata.mode & 0o777);
   }
-  await atomicWrite(path, `${JSON.stringify(value, null, 2)}\n`, outputMode ?? (metadata.mode & 0o777));
   return backup;
 }

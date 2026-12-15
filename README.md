@@ -41,6 +41,7 @@ claudex update [--upstream | --binary PATH] [--check [--json]]
 claudex upgrade [--upstream | --binary PATH] [--check [--json]]
 claudex rollback
 claudex integrate t3 [--path PATH] [--with-hub|--without-hub]
+claudex integrate codex [--path PATH]
 claudex claude [CLAUDE OPTIONS...]
 claudex run <opus|opus55|fable> [--] [CLAUDE OPTIONS...]
 claudex models [--json]
@@ -221,6 +222,20 @@ Round-robin distributes new sessions between eligible accounts. For a primary /
 backup arrangement, use `claudex configure --strategy fill-first`. Session
 bindings retain their account where possible, with failover when unavailable.
 Claude models use Claude accounts; Codex accounts serve Codex models.
+
+### Codex across several accounts
+
+`claudex integrate codex` points Codex (the CLI and T3's Codex threads) at the
+proxy, so every Codex account in the pool serves it with the same priority and
+failover rules as Claude. It sets `model_provider = "claudex"` in
+`~/.codex/config.toml`, keeps your other settings, and saves a backup first.
+
+ChatGPT spends purchased credits when a plan limit runs out instead of
+returning a rate limit, and offers no switch to stop that. The quota adapter
+(`claudex hub --install`) therefore checks recorded limits every 30 seconds and
+moves an account whose 5-hour or weekly window is used up below every available
+one, so credits are spent only once all accounts are used up. Remove the
+`model_provider` line to use Codex's own login again.
 
 `claudex configure --no-dashboard` disables the dashboard and management API.
 

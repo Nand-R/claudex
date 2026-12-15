@@ -202,7 +202,7 @@ export async function main(argv = process.argv.slice(2), io = console) {
 
   if (command === "integrate") {
     const [target, ...extra] = parsed.positionals;
-    if (!target || extra.length > 0) throw new Error("usage: claudex integrate t3 [--path PATH]");
+    if (!target || extra.length > 0) throw new Error("usage: claudex integrate <t3|codex> [--path PATH]");
     const results = await integrate(paths, manifest, target, {
       path: parsed.options.path, includeHub: Boolean(parsed.options.withHub), removeHub: Boolean(parsed.options.withoutHub),
     });
@@ -225,6 +225,7 @@ Usage:
   claudex upgrade [--upstream | --binary PATH] [--check [--json]]
   claudex rollback
   claudex integrate t3 [--path PATH] [--with-hub|--without-hub]
+  claudex integrate codex [--path PATH]
   claudex claude [--] [CLAUDE OPTIONS...]
   claudex run <opus|opus55|fable> [--] [CLAUDE OPTIONS...]
   claudex models [--json]

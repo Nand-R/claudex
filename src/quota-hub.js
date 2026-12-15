@@ -13,7 +13,7 @@ const REJECTED_STATUSES = new Set([401, 403]);
 const NOT_STARTED = Object.freeze({ used_percent: 0, known: true, hard_limited: false });
 
 export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "claude-cli/2.1.300 (external, cli)", fetchImpl = fetch, now = () => new Date(),
-  expiryRouting = false, routingIntervalMs = 5 * 60_000, log = () => {} }) {
+  expiryRouting = false, routingIntervalMs = 30_000, log = () => {} }) {
   const upstreamBase = new URL(upstreamUrl);
   if (upstreamBase.protocol !== "http:" || upstreamBase.hostname !== "127.0.0.1" ||
       upstreamBase.username || upstreamBase.password || !managementKey) {
@@ -80,29 +80,37 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
   const weeklyWindow = async (file) => {
     const cached = weeklyWindows.get(file.name);
     const usable = cached && (!cached.window.reset_at || Date.parse(cached.window.reset_at) > now().getTime());
-    const observed = file.type === "claude" ? schedulerAccount("claude", observedClaudeUsage(file, now()) ?? {}, "").seven_day : undefined;
+    const seen = file.type === "claude" ? schedulerAccount("claude", observedClaudeUsage(file, now()) ?? {}, "") : observedCodexUsage(file, now());
+    const observed = routingWindow(seen?.seven_day ?? seen?.weekly, seen?.five_hour, now());
     if (!observed && usable && now().getTime() - cached.at < MAX_CACHED_WINDOW_AGE_MS) return cached.window;
     let window = observed;
     if (!window && file.type === "claude") {
       try {
         const result = await claudeUsage(file);
         if (REJECTED_STATUSES.has(result.status_code)) window = null;
-        else if (result.status_code === 200) window = schedulerAccount("claude", JSON.parse(result.body), "").seven_day ?? NOT_STARTED;
+        else if (result.status_code === 200) {
+          const account = schedulerAccount("claude", JSON.parse(result.body), "");
+          window = routingWindow(account.seven_day ?? NOT_STARTED, account.five_hour, now());
+        }
       } catch { /* Fall back to the last known window below. */ }
       // Expiry routing leaves lower-priority accounts idle, so they have no model headers to observe.
       if (window === undefined && !usable) {
         const probed = await probeUsage(file);
-        if (probed) window = schedulerAccount("claude", probed, "").seven_day;
+        if (probed) {
+          const account = schedulerAccount("claude", probed, "");
+          window = routingWindow(account.seven_day, account.five_hour, now());
+        }
       }
     } else if (!window) {
       const account = await codexAccount(file);
-      window = account && (account.weekly ?? NOT_STARTED);
+      window = account && routingWindow(account.weekly ?? NOT_STARTED, account.five_hour, now());
     }
     if (window) weeklyWindows.set(file.name, { window, at: now().getTime() });
     return window === undefined && usable ? cached.window : window;
   };
   // Built-in priority routing sends new work to the highest priority, failing over on cooldowns.
   let routing;
+  const deferred = new Set();
   const routeByExpiry = () => routing ??= (async () => {
     const files = (await readFiles()).filter((file) => !file.disabled && ROUTED_PROVIDERS.includes(file.type) && file.provider === file.type);
     const changes = [];
@@ -112,9 +120,11 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
       const entries = await Promise.all(group.map(async (file) => ({ file, window: await weeklyWindow(file) })));
       // Reordering around a temporarily unreadable account would demote it for no reason.
       if (entries.some(({ window }) => window === undefined)) {
-        log(`expiry routing deferred: ${provider} quota is temporarily unavailable`);
+        if (!deferred.has(provider)) log(`expiry routing deferred: ${provider} quota is temporarily unavailable`);
+        deferred.add(provider);
         continue;
       }
+      deferred.delete(provider);
       const ranked = expiryOrder(entries, now());
       if (!ranked) continue;
       for (const [index, file] of ranked.entries()) {
@@ -232,6 +242,32 @@ export function expiryOrder(entries, now) {
   return entries.map((entry) => ({ ...entry, rank: rank(entry) }))
     .sort((left, right) => left.rank[0] - right.rank[0] || left.rank[1] - right.rank[1] || left.file.name.localeCompare(right.file.name))
     .map(({ file }) => file);
+}
+
+// A used-up 5-hour window blocks an account as much as a used-up week. ChatGPT then bills
+// credits instead of refusing, so such an account must rank after every available one
+// until that window resets.
+function routingWindow(weekly, fiveHour, now) {
+  if (!weekly || weekly.hard_limited || !fiveHour?.hard_limited || !(Date.parse(fiveHour.reset_at) > now.getTime())) return weekly;
+  return { ...weekly, hard_limited: true, reset_at: fiveHour.reset_at };
+}
+
+// Codex limit headers the proxy records from model responses; free to read, unlike /wham/usage.
+function observedCodexUsage(file, now) {
+  const observedAt = Date.parse(file.quota?.observed_at);
+  const age = now.getTime() - observedAt;
+  if (!Number.isFinite(age) || age < 0 || age > MAX_OBSERVATION_AGE_MS) return undefined;
+  const signals = Object.fromEntries(Object.entries(file.quota?.signals ?? {}).map(([key, value]) => [key.toLowerCase(), value]));
+  const window = (name) => {
+    const used = numeric(signals[`x-codex-${name}-used-percent`]);
+    const reset = numeric(signals[`x-codex-${name}-reset-at`]);
+    const minutes = numeric(signals[`x-codex-${name}-window-minutes`]);
+    if (used === undefined || reset === undefined || !minutes || reset * 1000 <= now.getTime()) return undefined;
+    return { used_percent: used, reset_at: reset, limit_window_seconds: minutes * 60 };
+  };
+  const primary = window("primary"), secondary = window("secondary");
+  if (!primary || !secondary) return undefined;
+  return schedulerAccount("codex", { rate_limit: { primary_window: primary, secondary_window: secondary } }, new Date(observedAt).toISOString());
 }
 
 function isClaudeUsageRead(payload) {
