@@ -152,7 +152,7 @@ test("Codex integration routes through the proxy, keeps other settings, and is i
   await integrate(paths, fixtureManifest(), "codex", { path: configPath });
   const text = await readFile(configPath, "utf8");
   assert.ok(result.backup);
-  assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o600);
   assert.equal(text, [
     'model_provider = "claudex"', 'model = "gpt-6.3-astra"', "",
     "[mcp_servers.keep]", 'command = "keep"', "",
