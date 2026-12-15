@@ -11,6 +11,11 @@ const ROUTED_PROVIDERS = ["claude", "codex"];
 const MAX_CACHED_WINDOW_AGE_MS = 30 * 60_000;
 const REJECTED_STATUSES = new Set([401, 403]);
 const NOT_STARTED = Object.freeze({ used_percent: 0, known: true, hard_limited: false });
+// Claude refuses with 429 once a plan limit is used up, so failover already protects it.
+const PAUSED_PROVIDERS = ["codex"];
+// A paused credential's note records when to resume it and any earlier note, so the pause
+// survives hub restarts and never touches credentials the user disabled.
+const PAUSE_NOTE = /^paused by claudex until (\S+)(?:; note: ([\s\S]*))?$/;
 
 export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "claude-cli/2.1.300 (external, cli)", fetchImpl = fetch, now = () => new Date(),
   expiryRouting = false, routingIntervalMs = 30_000, log = () => {} }) {
@@ -109,15 +114,32 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     return window === undefined && usable ? cached.window : window;
   };
   // Built-in priority routing sends new work to the highest priority, failing over on cooldowns.
+  // A failover, for example on a brief "at capacity" 429, can still land on a used-up Codex account,
+  // which ChatGPT bills as credits. Such accounts are disabled until their limit resets, or until
+  // no Codex account has plan usage left.
   let routing;
   const deferred = new Set();
+  const updateFile = async (file, fields) => {
+    const response = await managementFetch("/v0/management/auth-files/fields", {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: file.name, ...fields }),
+    });
+    if (!response.ok) throw new Error(`could not update routing for credential ${file.auth_index}`);
+  };
   const routeByExpiry = () => routing ??= (async () => {
-    const files = (await readFiles()).filter((file) => !file.disabled && ROUTED_PROVIDERS.includes(file.type) && file.provider === file.type);
+    // Credentials the user disabled stay out of routing; ones the hub paused stay in it.
+    const files = (await readFiles()).filter((file) => (!file.disabled || paused(file)) && ROUTED_PROVIDERS.includes(file.type) && file.provider === file.type);
     const changes = [];
+    const resume = async (file) => {
+      const { note } = paused(file);
+      await updateFile(file, { disabled: false, note });
+      Object.assign(file, { disabled: false, note });
+      changes.push({ provider: file.type, auth_index: file.auth_index, resumed: true });
+    };
     for (const provider of ROUTED_PROVIDERS) {
       const group = files.filter((file) => file.type === provider);
+      for (const file of group) if (file.disabled && !(Date.parse(paused(file).until) > now().getTime())) await resume(file);
       if (group.length < 2) continue;
-      const entries = await Promise.all(group.map(async (file) => ({ file, window: await weeklyWindow(file) })));
+      const entries = await Promise.all(group.filter((file) => !file.disabled).map(async (file) => ({ file, window: await weeklyWindow(file) })));
       // Reordering around a temporarily unreadable account would demote it for no reason.
       if (entries.some(({ window }) => window === undefined)) {
         if (!deferred.has(provider)) log(`expiry routing deferred: ${provider} quota is temporarily unavailable`);
@@ -125,15 +147,22 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
         continue;
       }
       deferred.delete(provider);
-      const ranked = expiryOrder(entries, now());
+      if (PAUSED_PROVIDERS.includes(provider)) {
+        if (entries.some(({ window }) => window && !window.hard_limited)) {
+          for (const { file, window } of entries) {
+            if (!window?.hard_limited || !(Date.parse(window.reset_at) > now().getTime())) continue;
+            await updateFile(file, { disabled: true, note: pauseNote(window.reset_at, file.note) });
+            file.disabled = true;
+            changes.push({ provider, auth_index: file.auth_index, paused_until: window.reset_at });
+          }
+        } else for (const file of group) if (file.disabled) await resume(file);
+      }
+      const ranked = expiryOrder(entries.filter(({ file }) => !file.disabled), now());
       if (!ranked) continue;
       for (const [index, file] of ranked.entries()) {
         const priority = ranked.length - index;
         if (Number(file.priority ?? 0) === priority) continue;
-        const response = await managementFetch("/v0/management/auth-files/fields", {
-          method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: file.name, priority }),
-        });
-        if (!response.ok) throw new Error(`could not update routing priority for credential ${file.auth_index}`);
+        await updateFile(file, { priority });
         changes.push({ provider, auth_index: file.auth_index, priority });
       }
     }
@@ -219,7 +248,10 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
   if (expiryRouting) {
     let timer;
     const tick = () => routeByExpiry().then((changes) => {
-      for (const change of changes) log(`expiry routing: ${change.provider} credential ${change.auth_index} -> priority ${change.priority}`);
+      for (const change of changes) {
+        const action = change.resumed ? "resumed" : change.paused_until ? `paused until ${change.paused_until}` : `priority ${change.priority}`;
+        log(`expiry routing: ${change.provider} credential ${change.auth_index} -> ${action}`);
+      }
     }, (error) => log(`expiry routing skipped: ${error.message}`));
     server.on("listening", () => { tick(); timer = setInterval(tick, routingIntervalMs); timer.unref(); });
     server.on("close", () => clearInterval(timer));
@@ -250,6 +282,15 @@ export function expiryOrder(entries, now) {
 function routingWindow(weekly, fiveHour, now) {
   if (!weekly || weekly.hard_limited || !fiveHour?.hard_limited || !(Date.parse(fiveHour.reset_at) > now.getTime())) return weekly;
   return { ...weekly, hard_limited: true, reset_at: fiveHour.reset_at };
+}
+
+function paused(file) {
+  const match = file.disabled && typeof file.note === "string" && PAUSE_NOTE.exec(file.note);
+  return match ? { until: match[1], note: match[2] ?? "" } : undefined;
+}
+
+function pauseNote(until, note) {
+  return `paused by claudex until ${until}${note ? `; note: ${note}` : ""}`;
 }
 
 // Codex limit headers the proxy records from model responses; free to read, unlike /wham/usage.

@@ -233,9 +233,13 @@ failover rules as Claude. It sets `model_provider = "claudex"` in
 ChatGPT spends purchased credits when a plan limit runs out instead of
 returning a rate limit, and offers no switch to stop that. The quota adapter
 (`claudex hub --install`) therefore checks recorded limits every 30 seconds and
-moves an account whose 5-hour or weekly window is used up below every available
-one, so credits are spent only once all accounts are used up. Remove the
-`model_provider` line to use Codex's own login again.
+disables an account whose 5-hour or weekly window is used up while another
+still has plan usage, with the note `paused by claudex until <reset>`. Ranking
+it last is not enough: the proxy fails over on any 429, including a brief
+"Codex is at capacity", and would land on the used-up account. The adapter
+enables it again when that window resets, or as soon as no account has plan
+usage left, so credits are spent only then. Accounts you disable yourself are
+left alone. Remove the `model_provider` line to use Codex's own login again.
 
 `claudex configure --no-dashboard` disables the dashboard and management API.
 

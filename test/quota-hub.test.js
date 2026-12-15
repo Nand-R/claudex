@@ -374,14 +374,35 @@ const codex = (index, primaryUsed, weeklyResetHours, options = {}) => ({
   ...options,
 });
 
-test("an account with a used-up 5-hour window ranks after available ones, so credits are a last resort", async (t) => {
+const fiveHourReset = new Date(now.getTime() + 3600_000).toISOString();
+
+test("a used-up 5-hour window ranks a Claude account last and pauses a Codex account, so credits are a last resort", async (t) => {
   const { server, calls } = await fixture(t, [codex("plus", 100, 24, { priority: 2 }), codex("pro", 10, 120, { priority: 1 }),
     weekly("five-hour-out", 24, "0.4", { quota: { ...weekly("x", 24).quota, signals: { ...weekly("x", 24).quota.signals, "Anthropic-Ratelimit-Unified-5h-Utilization": "1" } } }),
     weekly("fresh", 72)]);
-  await server.routeByExpiry();
+  const changes = await server.routeByExpiry();
+  // A failover to the used-up Plus account would bill credits, so the proxy must not see it at all.
   assert.deepEqual(priorityPatches(calls), [
     { name: "claude-fresh.json", priority: 2 }, { name: "claude-five-hour-out.json", priority: 1 },
-    { name: "codex-pro.json", priority: 2 }, { name: "codex-plus.json", priority: 1 },
+    { name: "codex-plus.json", disabled: true, note: `paused by claudex until ${fiveHourReset}` },
   ]);
+  assert.deepEqual(changes.at(-1), { provider: "codex", auth_index: "plus", paused_until: fiveHourReset });
   assert.equal(calls.filter((call) => call.path.endsWith("api-call")).length, 0, "recorded limit headers need no provider reads");
+});
+
+test("a paused Codex account keeps its note and resumes once its limit resets", async (t) => {
+  const pausedUntil = (until) => ({ disabled: true, note: `paused by claudex until ${until}; note: work account` });
+  const { server, calls } = await fixture(t, [codex("plus", 0, 24, pausedUntil(new Date(now.getTime() - 1000).toISOString())),
+    codex("pro", 10, 120, { priority: 1 }), codex("waiting", 100, 48, pausedUntil(fiveHourReset)),
+    codex("mine", 0, 12, { disabled: true }), codex("user-note", 0, 12, { disabled: true, note: "paused by me" })]);
+  const changes = await server.routeByExpiry();
+  assert.deepEqual(priorityPatches(calls).filter((patch) => "disabled" in patch), [{ name: "codex-plus.json", disabled: false, note: "work account" }]);
+  assert.deepEqual(changes[0], { provider: "codex", auth_index: "plus", resumed: true });
+});
+
+test("paused Codex accounts resume when no account has plan usage left", async (t) => {
+  const { server, calls } = await fixture(t, [codex("plus", 100, 24, { disabled: true, note: `paused by claudex until ${fiveHourReset}` }),
+    codex("pro", 100, 120, { priority: 1 })]);
+  await server.routeByExpiry();
+  assert.deepEqual(priorityPatches(calls).filter((patch) => "disabled" in patch), [{ name: "codex-plus.json", disabled: false, note: "" }]);
 });
