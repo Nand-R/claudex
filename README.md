@@ -231,9 +231,11 @@ failover rules as Claude. It sets `model_provider = "claudex"` in
 `~/.codex/config.toml`, keeps your other settings, and saves a backup first.
 
 ChatGPT spends purchased credits when a plan limit runs out instead of
-returning a rate limit, so the proxy cannot see that the account is used up.
-Turn off credit usage in your ChatGPT settings: an exhausted account then fails
-over to the next one. Remove the `model_provider` line to use Codex's own login again.
+returning a rate limit, and offers no switch to stop that. The quota adapter
+(`claudex hub --install`) therefore checks recorded limits every 30 seconds and
+moves an account whose 5-hour or weekly window is used up below every available
+one, so credits are spent only once all accounts are used up. Remove the
+`model_provider` line to use Codex's own login again.
 
 `claudex configure --no-dashboard` disables the dashboard and management API.
 
