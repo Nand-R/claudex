@@ -44,7 +44,10 @@ services:
     networks: [default, internal]
     ulimits:
       nofile: { soft: 262144, hard: 262144 }
+    # memswap_limit = mem_limit everywhere: no swap on top of the cap, so an
+    # overrun is OOM-killed and restarted instead of thrashing the host disk.
     mem_limit: 8g
+    memswap_limit: 8g
     logging: *logging
 
   # Receives claudex-tap's events on a unix socket, redacts them and writes the
@@ -68,6 +71,7 @@ services:
       - ${HOME}/.config/claudex:/redact/config:ro
       - ${HOME}/.local/state/claudex/auth:/redact/auth:ro
     mem_limit: 2g
+    memswap_limit: 2g
 
   deriver:
     <<: *sink
@@ -86,6 +90,7 @@ services:
       - ${HOME}/.config/claudex:/redact/config:ro
       - ${HOME}/.local/state/claudex/auth:/redact/auth:ro
     mem_limit: 1g
+    memswap_limit: 1g
 
 secrets:
   clickhouse_writer:

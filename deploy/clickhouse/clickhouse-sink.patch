@@ -1499,7 +1499,7 @@ index 30d3cd5..425d696 100644
  	out := make([]string, 0, len(h))
  	for _, v := range h {
 diff --git a/plugins/clickhouse-sink/redact/redact.go b/plugins/clickhouse-sink/redact/redact.go
-index dfcf395..f0319ce 100644
+index dfcf395..f375a49 100644
 --- a/plugins/clickhouse-sink/redact/redact.go
 +++ b/plugins/clickhouse-sink/redact/redact.go
 @@ -31,7 +31,9 @@ const (
@@ -1674,16 +1674,22 @@ index dfcf395..f0319ce 100644
  	case name == ".env" || strings.HasSuffix(name, ".env"):
  		var out []string
  		sc := bufio.NewScanner(bytes.NewReader(raw))
-@@ -313,7 +371,7 @@ func readSecrets(path string) []string {
+@@ -313,8 +371,13 @@ func readSecrets(path string) []string {
  				out = append(out, strings.Trim(strings.TrimSpace(value), `"'`))
  			}
  		}
 -		return out
 +		return out, true
  	default:
++		// A binary file such as the proxy's kv.db holds no line secrets; its
++		// fragments would only grow the set on every rewrite.
++		if bytes.IndexByte(raw, 0) >= 0 {
++			return nil, true
++		}
  		var out []string
  		sc := bufio.NewScanner(bytes.NewReader(raw))
-@@ -322,7 +380,7 @@ func readSecrets(path string) []string {
+ 		for sc.Scan() {
+@@ -322,7 +385,7 @@ func readSecrets(path string) []string {
  				out = append(out, line)
  			}
  		}
@@ -1692,6 +1698,46 @@ index dfcf395..f0319ce 100644
  	}
  }
  
+diff --git a/plugins/clickhouse-sink/redact/redact_test.go b/plugins/clickhouse-sink/redact/redact_test.go
+index ab5590e..d202d53 100644
+--- a/plugins/clickhouse-sink/redact/redact_test.go
++++ b/plugins/clickhouse-sink/redact/redact_test.go
+@@ -136,3 +136,35 @@ func TestRedactorPicksUpRotatedToken(t *testing.T) {
+ 		t.Errorf("rotated token survived: %s", row.RequestBody)
+ 	}
+ }
++
++func TestBinaryFileAddsNoSecrets(t *testing.T) {
++	authDir, _ := writeSecretFiles(t)
++	db := filepath.Join(authDir, "kv.db")
++	writeFile(t, db, "\x00\x00bolt\nfragment-one-0123456789\x00\n")
++	r := mustNew(t)
++	r.Configure([]string{authDir}, nil)
++	r.mu.Lock()
++	size := len(r.known)
++	r.mu.Unlock()
++	before := r.Loads()
++
++	writeFile(t, db, "\x00\x00bolt\nfragment-two-9876543210\x00\n")
++	future := time.Now().Add(time.Minute)
++	if errTouch := os.Chtimes(db, future, future); errTouch != nil {
++		t.Fatal(errTouch)
++	}
++	r.Configure([]string{authDir}, nil)
++	r.mu.Lock()
++	grown := len(r.known)
++	_, hasFragment := r.known["fragment-two-9876543210"]
++	r.mu.Unlock()
++	if grown != size || hasFragment {
++		t.Errorf("a rewritten binary file grew the secret set: %d -> %d", size, grown)
++	}
++	if r.Loads() != before {
++		t.Error("a rewritten binary file changed Loads")
++	}
++	if len(r.Failed()) != 0 {
++		t.Errorf("a binary file was reported as failed: %v", r.Failed())
++	}
++}
 diff --git a/plugins/clickhouse-sink/redact_fields_test.go b/plugins/clickhouse-sink/redact_fields_test.go
 new file mode 100644
 index 0000000..8fb36a2

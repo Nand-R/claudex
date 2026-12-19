@@ -156,6 +156,8 @@ metadata.
   back to the client API key, `session_id` can carry a client header);
 - the known-secret set only grows, so a credential file read mid-rewrite or a
   rotated OAuth token is never forgotten; files are re-checked every 5 s;
+  binary files (any NUL byte), such as the proxy's `kv.db` in the auth
+  directory, are skipped, since their fragments would grow the set without end;
 - captures are capped (64 MiB per request, 512 MiB in flight), the ClickHouse
   client ignores redirects and proxy variables, and ClickHouse error text, which
   can quote rejected rows, is not logged;
