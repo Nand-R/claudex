@@ -223,7 +223,9 @@ test("batch starts are paced and 429s cool future work without replaying the rej
     if (starts.length === 3) response.writeHead(429, { "Retry-After": "3600" });
     response.end("original");
   }));
-  const hub = await listen(t, createQuotaHub({ upstreamUrl, managementKey, batchSpacingMs: 50 }));
+  const hub = await listen(t, createQuotaHub({
+    upstreamUrl, managementKey, batchSpacingMs: 50, batchCooldownMinMs: 10, batchCooldownMaxMs: 1_000,
+  }));
   const post = (path = "/batch/v1/responses") => fetch(hub + path, { method: "POST", body: "{}" });
   const start = Date.now();
   assert.equal((await post()).status, 200);

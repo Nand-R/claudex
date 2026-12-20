@@ -8,9 +8,11 @@ const API_CALL_PATHS = new Set(["/v0/management/api-call", "/v8/management/reque
 const MAX_OBSERVATION_AGE_MS = 15 * 60_000;
 const MAX_BODY_BYTES = 1024 * 1024;
 const BATCH_CONCURRENCY = 2;
-const BATCH_REQUEST_LIMIT = 18;
+const BATCH_REQUEST_LIMIT = 12;
 const BATCH_BUFFER_BYTES = 64 * 1024 * 1024;
 const BATCH_WAIT_MS = 60_000;
+const BATCH_COOLDOWN_MIN_MS = 10_000;
+const BATCH_COOLDOWN_MAX_MS = 60_000;
 const ROUTED_PROVIDERS = ["claude", "codex"];
 const MAX_CACHED_WINDOW_AGE_MS = 30 * 60_000;
 const REJECTED_STATUSES = new Set([401, 403]);
@@ -22,7 +24,8 @@ const PAUSED_PROVIDERS = ["codex"];
 const PAUSE_NOTE = /^paused by claudex until (\S+)(?:; note: ([\s\S]*))?$/;
 
 export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "claude-cli/2.1.300 (external, cli)", fetchImpl = fetch, now = () => new Date(),
-  expiryRouting = false, routingIntervalMs = 30_000, batchSpacingMs = 3_000, log = () => {} }) {
+  expiryRouting = false, routingIntervalMs = 30_000, batchSpacingMs = 6_000,
+  batchCooldownMinMs = BATCH_COOLDOWN_MIN_MS, batchCooldownMaxMs = BATCH_COOLDOWN_MAX_MS, log = () => {} }) {
   const upstreamBase = new URL(upstreamUrl);
   if (upstreamBase.protocol !== "http:" || upstreamBase.hostname !== "127.0.0.1" ||
       upstreamBase.username || upstreamBase.password || !managementKey) {
@@ -43,7 +46,7 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ authIndex: file.auth_index, method: "GET", url, header: { Authorization: "Bearer $TOKEN$", ...headers } }),
   }).then((response) => response.json());
-  const submitBatch = batchForwarder(upstreamBase, batchSpacingMs);
+  const submitBatch = batchForwarder(upstreamBase, batchSpacingMs, batchCooldownMinMs, batchCooldownMaxMs);
   const probes = new Map();
   const probeUsage = async (file) => {
     if (!file || file.disabled || file.type !== "claude" || file.provider !== "claude") return undefined;
@@ -416,12 +419,13 @@ function json(response, status, payload) {
 // Keep slow or rate-limited background work off the interactive path. Drain
 // uploads while waiting: unread socket data can hide a client disconnect.
 // The client owns retries. Never replay a streamed turn.
-function batchForwarder(upstreamBase, spacingMs) {
+function batchForwarder(upstreamBase, spacingMs, batchCooldownMinMs, batchCooldownMaxMs) {
   const waiting = new Set();
   let outstanding = 0;
   let buffered = 0;
   let active = 0;
   let nextStart = 0;
+  let cooldownBackoffMs = 0;
   let timer;
 
   function pump() {
@@ -443,10 +447,17 @@ function batchForwarder(upstreamBase, spacingMs) {
     const upstream = forward(request, response, upstreamBase, Buffer.concat(chunks));
     chunks.length = 0;
     upstream.on("response", (incoming) => {
-      if (incoming.statusCode !== 429) return;
+      if (incoming.statusCode !== 429) {
+        cooldownBackoffMs = 0;
+        return;
+      }
       const hint = incoming.headers["retry-after"];
-      const ms = /^\d+(?:\.\d+)?$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now();
-      const cooldown = Number.isFinite(ms) ? Math.min(ms, BATCH_WAIT_MS) : 10_000;
+      const value = Array.isArray(hint) ? hint[0] : hint;
+      const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value ?? "") - Date.now();
+      const hinted = Number.isFinite(ms) && ms > 0 ? ms : 0;
+      const cooldown = Math.min(batchCooldownMaxMs, Math.max(batchCooldownMinMs,
+        hinted || cooldownBackoffMs * 2 || batchCooldownMinMs));
+      cooldownBackoffMs = cooldown;
       nextStart = Math.max(nextStart, Date.now() + cooldown);
       pump();
     });
@@ -456,7 +467,8 @@ function batchForwarder(upstreamBase, spacingMs) {
   return (request, response) => {
     const busy = () => {
       if (response.writableEnded || response.destroyed) return;
-      response.setHeader("Retry-After", String(Math.max(1, Math.ceil((nextStart - Date.now()) / 1000))));
+      response.setHeader("Retry-After", String(Math.max(1, Math.ceil(
+        (Math.max(nextStart, Date.now() + spacingMs) - Date.now()) / 1000))));
       json(response, 429, { error: { message: "Codex batch queue busy" } });
     };
     if (outstanding >= BATCH_REQUEST_LIMIT) return busy();
