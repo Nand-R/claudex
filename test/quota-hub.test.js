@@ -172,34 +172,70 @@ test("forwarded model requests keep their body, authentication, version headers 
   assert.equal(calls[0].authorization, "Bearer original-proxy-key");
 });
 
-test("Codex response requests retry a cooldown and serialize concurrent turns", async (t) => {
-  let attempts = 0;
-  let active = 0;
-  let peak = 0;
-  const backend = createServer(async (request, response) => {
-    for await (const _ of request);
-    active += 1;
-    peak = Math.max(peak, active);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    attempts += 1;
-    if (attempts === 1) {
-      response.writeHead(429, { "Retry-After": "0" });
-      response.end('{"error":"cooldown"}');
-    } else {
-      response.end('{"ok":true}');
-    }
-    active -= 1;
+test("busy batch streams leave interactive calls free and release slots on cancellation", { timeout: 5000 }, async (t) => {
+  const calls = [];
+  const upstreamUrl = await listen(t, createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    calls.push([request.url, body, request.headers.authorization]);
+    if (body === "hold") response.write("streaming");
+    else response.end(body);
+  }));
+  const server = createQuotaHub({ upstreamUrl, managementKey, batchSpacingMs: 0 });
+  const hub = await listen(t, server);
+  const post = (body, path = "/batch/v1/responses?stream=true", signal) => fetch(hub + path, {
+    method: "POST", body, signal, headers: { Authorization: "Bearer original" },
   });
-  const upstreamUrl = await listen(t, backend);
-  const hub = await listen(t, createQuotaHub({ upstreamUrl, managementKey }));
-  const request = () => fetch(hub + "/v1/responses", {
-    method: "POST", headers: { Authorization: "Bearer model-key", "Content-Type": "application/json" },
-    body: '{"model":"gpt-6.3-astra","input":"ok"}',
-  });
-  const responses = await Promise.all([request(), request()]);
-  assert.deepEqual(await Promise.all(responses.map((response) => response.json())), [{ ok: true }, { ok: true }]);
-  assert.equal(peak, 1);
-  assert.equal(attempts, 3);
+  const first = await post("hold");
+  const second = await post("hold");
+  const cancel = new AbortController();
+  const queued = once(server, "request");
+  const abandoned = post("x".repeat(512 * 1024), undefined, cancel.signal);
+  const [upload, waiting] = await queued;
+  const closed = once(waiting, "close");
+  if (!upload.readableEnded) await once(upload, "end");
+  cancel.abort();
+  await assert.rejects(abandoned, { name: "AbortError" });
+  await closed;
+  const received = once(server, "request");
+  const next = post("next", "/batch/v1/responses/compact");
+  await received;
+  assert.equal(await (await post("interactive", "/v1/responses")).text(), "interactive");
+  assert.equal(await (await post("claude", "/batch/v1/messages")).text(), "claude");
+  assert.deepEqual(calls, [
+    ["/v1/responses?stream=true", "hold", "Bearer original"],
+    ["/v1/responses?stream=true", "hold", "Bearer original"],
+    ["/v1/responses", "interactive", "Bearer original"],
+    ["/v1/messages", "claude", "Bearer original"],
+  ]);
+  await first.body.cancel();
+  assert.equal(await (await next).text(), "next");
+  assert.deepEqual(calls.slice(4), [["/v1/responses/compact", "next", "Bearer original"]]);
+  await second.body.cancel();
+});
+
+test("batch starts are paced and 429s cool future work without replaying the rejected request", { timeout: 5000 }, async (t) => {
+  const starts = [];
+  const upstreamUrl = await listen(t, createServer((request, response) => {
+    request.resume();
+    starts.push(Date.now());
+    if (starts.length === 2) response.writeHead(429, { "Retry-After": "0.15" });
+    if (starts.length === 3) response.writeHead(429, { "Retry-After": "3600" });
+    response.end("original");
+  }));
+  const hub = await listen(t, createQuotaHub({ upstreamUrl, managementKey, batchSpacingMs: 50 }));
+  const post = (path = "/batch/v1/responses") => fetch(hub + path, { method: "POST", body: "{}" });
+  const start = Date.now();
+  assert.equal((await post()).status, 200);
+  assert.equal((await post()).status, 429);
+  const limited = await post();
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get("retry-after"), "3600");
+  assert.equal(await limited.text(), "original");
+  assert.equal((await post("/v1/responses")).status, 200);
+  assert.equal(starts.length, 4);
+  assert.ok(starts[1] >= start + 50);
+  assert.ok(starts[2] >= starts[1] + 150);
 });
 
 test("HTTP and WebSocket paths cannot escape the configured upstream", async (t) => {

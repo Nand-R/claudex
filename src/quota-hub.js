@@ -7,8 +7,10 @@ const STATUS_PATH = "/v0/management/quota-scheduler/status";
 const API_CALL_PATHS = new Set(["/v0/management/api-call", "/v8/management/requests/api-call"]);
 const MAX_OBSERVATION_AGE_MS = 15 * 60_000;
 const MAX_BODY_BYTES = 1024 * 1024;
-const MAX_MODEL_BODY_BYTES = 32 * 1024 * 1024;
-const MAX_MODEL_RETRIES = 2;
+const BATCH_CONCURRENCY = 2;
+const BATCH_REQUEST_LIMIT = 18;
+const BATCH_BUFFER_BYTES = 64 * 1024 * 1024;
+const BATCH_WAIT_MS = 60_000;
 const ROUTED_PROVIDERS = ["claude", "codex"];
 const MAX_CACHED_WINDOW_AGE_MS = 30 * 60_000;
 const REJECTED_STATUSES = new Set([401, 403]);
@@ -20,7 +22,7 @@ const PAUSED_PROVIDERS = ["codex"];
 const PAUSE_NOTE = /^paused by claudex until (\S+)(?:; note: ([\s\S]*))?$/;
 
 export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "claude-cli/2.1.300 (external, cli)", fetchImpl = fetch, now = () => new Date(),
-  expiryRouting = false, routingIntervalMs = 30_000, log = () => {} }) {
+  expiryRouting = false, routingIntervalMs = 30_000, batchSpacingMs = 3_000, log = () => {} }) {
   const upstreamBase = new URL(upstreamUrl);
   if (upstreamBase.protocol !== "http:" || upstreamBase.hostname !== "127.0.0.1" ||
       upstreamBase.username || upstreamBase.password || !managementKey) {
@@ -41,16 +43,8 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ authIndex: file.auth_index, method: "GET", url, header: { Authorization: "Bearer $TOKEN$", ...headers } }),
   }).then((response) => response.json());
+  const submitBatch = batchForwarder(upstreamBase, batchSpacingMs);
   const probes = new Map();
-  // Keep Codex turns from arriving as a burst while the only plan-safe account
-  // is cooling down. The paused account remains unavailable so this never turns
-  // a transient throttle into an automatic credit spend.
-  let modelQueue = Promise.resolve();
-  const enqueueModel = (task) => {
-    const run = modelQueue.then(task, task);
-    modelQueue = run.catch(() => {});
-    return run;
-  };
   const probeUsage = async (file) => {
     if (!file || file.disabled || file.type !== "claude" || file.provider !== "claude") return undefined;
     if (probes.has(file.auth_index)) return probes.get(file.auth_index);
@@ -183,7 +177,17 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
   const server = createServer(async (request, response) => {
     try {
       if (!request.url.startsWith("/") || request.url.startsWith("//") || request.url.includes("\\")) return json(response, 400, { error: "invalid_path" });
-      const path = new URL(request.url, upstreamBase).pathname;
+      const { pathname: path, search } = new URL(request.url, upstreamBase);
+      // A batch client can use the same base URL for Claude and Codex. Only
+      // Codex Responses share the batch slots. Never alias management URLs.
+      if (path.startsWith("/batch/v1/")) {
+        const apiPath = path.slice("/batch".length);
+        request.url = apiPath + search;
+        if (request.method === "POST" && (apiPath === "/v1/responses" || apiPath === "/v1/responses/compact")) {
+          return submitBatch(request, response);
+        }
+        return forward(request, response, upstreamBase);
+      }
       if (path === "/healthz") return json(response, 200, { status: "ok" });
       if (/^\/v(?:0|8)\/management(?:\/|$)/.test(path) && !authenticated(request.headers, managementKey)) {
         return json(response, 401, { error: "unauthorized" });
@@ -206,10 +210,6 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
             return [file.name, await codexAccount(file) ?? unknownAccount("codex")];
           }));
         return json(response, 200, { accounts: Object.fromEntries(entries) });
-      }
-      if (request.method === "POST" && path === "/v1/responses") {
-        const body = await readBody(request, MAX_MODEL_BODY_BYTES);
-        return enqueueModel(() => forwardWithRetry(request, response, upstreamBase, body));
       }
       if (request.method === "POST" && API_CALL_PATHS.has(path)) {
         const body = await readBody(request);
@@ -397,12 +397,12 @@ function authenticated(headers, expected) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-async function readBody(request, maxBytes = MAX_BODY_BYTES) {
+async function readBody(request) {
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > maxBytes) throw Object.assign(new Error("request body too large"), { code: "BODY_TOO_LARGE" });
+    if (size > MAX_BODY_BYTES) throw Object.assign(new Error("request body too large"), { code: "BODY_TOO_LARGE" });
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -411,6 +411,78 @@ async function readBody(request, maxBytes = MAX_BODY_BYTES) {
 function json(response, status, payload) {
   response.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" });
   response.end(JSON.stringify(payload));
+}
+
+// Keep slow or rate-limited background work off the interactive path. Drain
+// uploads while waiting: unread socket data can hide a client disconnect.
+// The client owns retries. Never replay a streamed turn.
+function batchForwarder(upstreamBase, spacingMs) {
+  const waiting = new Set();
+  let outstanding = 0;
+  let buffered = 0;
+  let active = 0;
+  let nextStart = 0;
+  let timer;
+
+  function pump() {
+    clearTimeout(timer);
+    if (!waiting.size || active >= BATCH_CONCURRENCY) return;
+    const delay = nextStart - Date.now();
+    if (delay > 0) {
+      timer = setTimeout(pump, delay);
+      return;
+    }
+    const job = waiting.values().next().value;
+    waiting.delete(job);
+    clearTimeout(job.timeout);
+    const { request, response, chunks } = job;
+    if (response.writableEnded || response.destroyed || request.socket.destroyed) return pump();
+    active++;
+    nextStart = Date.now() + spacingMs;
+    response.once("close", () => { active--; pump(); });
+    const upstream = forward(request, response, upstreamBase, Buffer.concat(chunks));
+    chunks.length = 0;
+    upstream.setTimeout(120_000, () => upstream.destroy(new Error("idle batch upstream")));
+    upstream.on("response", (incoming) => {
+      if (incoming.statusCode !== 429) return;
+      const hint = incoming.headers["retry-after"];
+      const ms = /^\d+(?:\.\d+)?$/.test(hint) ? Number(hint) * 1000 : Date.parse(hint) - Date.now();
+      const cooldown = Number.isFinite(ms) ? Math.min(ms, BATCH_WAIT_MS) : 10_000;
+      nextStart = Math.max(nextStart, Date.now() + cooldown);
+      pump();
+    });
+    pump();
+  }
+
+  return (request, response) => {
+    const busy = () => {
+      if (response.writableEnded || response.destroyed) return;
+      response.setHeader("Retry-After", String(Math.max(1, Math.ceil((nextStart - Date.now()) / 1000))));
+      json(response, 429, { error: { message: "Codex batch queue busy" } });
+    };
+    if (outstanding >= BATCH_REQUEST_LIMIT) return busy();
+    outstanding++;
+    const job = { request, response, chunks: [], timeout: setTimeout(busy, BATCH_WAIT_MS) };
+    let bytes = 0;
+    request.on("data", (chunk) => {
+      if (response.writableEnded || response.destroyed) return;
+      if (buffered + chunk.length > BATCH_BUFFER_BYTES) return busy();
+      bytes += chunk.length;
+      buffered += chunk.length;
+      job.chunks.push(chunk);
+    });
+    request.on("end", () => {
+      if (response.writableEnded || response.destroyed) return;
+      waiting.add(job);
+      pump();
+    });
+    response.once("close", () => {
+      clearTimeout(job.timeout);
+      buffered -= bytes;
+      outstanding--;
+      if (waiting.delete(job)) pump();
+    });
+  };
 }
 
 function forward(request, response, upstreamBase, body) {
@@ -423,43 +495,7 @@ function forward(request, response, upstreamBase, body) {
   response.on("close", () => upstream.destroy());
   if (body) upstream.end(body);
   else request.pipe(upstream);
-}
-
-function forwardWithRetry(request, response, upstreamBase, body, attempt = 0) {
-  return new Promise((resolve) => {
-    const upstream = httpRequest(new URL(request.url, upstreamBase), { method: request.method, headers: request.headers }, (incoming) => {
-      if (incoming.statusCode === 429 && attempt < MAX_MODEL_RETRIES) {
-        const delay = retryDelayMs(incoming.headers["retry-after"]);
-        incoming.resume();
-        incoming.once("end", () => {
-          if (response.destroyed) return resolve();
-          const timer = setTimeout(() => resolve(forwardWithRetry(request, response, upstreamBase, body, attempt + 1)), delay);
-          timer.unref?.();
-        });
-        return;
-      }
-      response.writeHead(incoming.statusCode, incoming.headers);
-      incoming.on("error", () => response.destroy());
-      incoming.on("end", resolve);
-      incoming.pipe(response);
-    });
-    upstream.on("error", () => {
-      if (!response.headersSent) json(response, 502, { error: "proxy_unavailable" });
-      else response.destroy();
-      resolve();
-    });
-    response.on("close", () => upstream.destroy());
-    upstream.end(body);
-  });
-}
-
-function retryDelayMs(value) {
-  if (Array.isArray(value)) value = value[0];
-  if (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim())) {
-    return Math.min(60_000, Math.max(0, Number(value) * 1000));
-  }
-  const date = Date.parse(value ?? "");
-  return Number.isFinite(date) ? Math.min(60_000, Math.max(0, date - Date.now())) : 1_000;
+  return upstream;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
