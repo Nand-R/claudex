@@ -76,10 +76,9 @@ transient-error-cooldown-seconds: -1
 
 # Give provider calls one retry after a transient 429 and honor its cooldown.
 # The pause is bounded so one exhausted credential cannot stall all clients.
-retry:
-  request-retry: 1
-  max-retry-credentials: 0
-  max-retry-interval: 60
+request-retry: 1
+max-retry-credentials: 0
+max-retry-interval: 60
 
 routing:
   strategy: ${yamlString(strategy)}
