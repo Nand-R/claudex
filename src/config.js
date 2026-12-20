@@ -74,6 +74,11 @@ logging-to-file: false
 request-log: false
 transient-error-cooldown-seconds: -1
 
+# Let provider calls retry one transient failure and honor its cooldown.
+# The pause is bounded so one exhausted credential cannot stall all clients.
+request-retry: 1
+max-retry-interval: 60
+
 routing:
   strategy: ${yamlString(strategy)}
   session-affinity: ${Boolean(sessionAffinity)}

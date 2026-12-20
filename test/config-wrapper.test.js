@@ -29,6 +29,8 @@ test("setup config is loopback-only and preserves its generated key", async (t) 
   assert.equal(await readProxyKey(paths.proxyConfig), first.proxyKey);
   const config = await readFile(paths.proxyConfig, "utf8");
   assert.doesNotMatch(config, /oauth-model-alias|oauth-excluded-models/);
+  assert.match(config, /request-retry: 1/);
+  assert.match(config, /max-retry-interval: 60/);
   assert.match(config, /user-agent: "claude-cli\/2\.1\.257 \(external, cli\)"/);
   assert.deepEqual(summary, {
     host: "127.0.0.1",
