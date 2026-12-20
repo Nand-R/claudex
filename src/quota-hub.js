@@ -442,7 +442,6 @@ function batchForwarder(upstreamBase, spacingMs) {
     response.once("close", () => { active--; pump(); });
     const upstream = forward(request, response, upstreamBase, Buffer.concat(chunks));
     chunks.length = 0;
-    upstream.setTimeout(120_000, () => upstream.destroy(new Error("idle batch upstream")));
     upstream.on("response", (incoming) => {
       if (incoming.statusCode !== 429) return;
       const hint = incoming.headers["retry-after"];
