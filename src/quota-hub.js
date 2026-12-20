@@ -7,12 +7,6 @@ const STATUS_PATH = "/v0/management/quota-scheduler/status";
 const API_CALL_PATHS = new Set(["/v0/management/api-call", "/v8/management/requests/api-call"]);
 const MAX_OBSERVATION_AGE_MS = 15 * 60_000;
 const MAX_BODY_BYTES = 1024 * 1024;
-const BATCH_CONCURRENCY = 2;
-const BATCH_REQUEST_LIMIT = 12;
-const BATCH_BUFFER_BYTES = 64 * 1024 * 1024;
-const BATCH_WAIT_MS = 60_000;
-const BATCH_COOLDOWN_MIN_MS = 10_000;
-const BATCH_COOLDOWN_MAX_MS = 60_000;
 const ROUTED_PROVIDERS = ["claude", "codex"];
 const MAX_CACHED_WINDOW_AGE_MS = 30 * 60_000;
 const REJECTED_STATUSES = new Set([401, 403]);
@@ -24,8 +18,7 @@ const PAUSED_PROVIDERS = ["codex"];
 const PAUSE_NOTE = /^paused by claudex until (\S+)(?:; note: ([\s\S]*))?$/;
 
 export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "claude-cli/2.1.300 (external, cli)", fetchImpl = fetch, now = () => new Date(),
-  expiryRouting = false, routingIntervalMs = 30_000, batchSpacingMs = 6_000,
-  batchCooldownMinMs = BATCH_COOLDOWN_MIN_MS, batchCooldownMaxMs = BATCH_COOLDOWN_MAX_MS, log = () => {} }) {
+  expiryRouting = false, routingIntervalMs = 30_000, log = () => {} }) {
   const upstreamBase = new URL(upstreamUrl);
   if (upstreamBase.protocol !== "http:" || upstreamBase.hostname !== "127.0.0.1" ||
       upstreamBase.username || upstreamBase.password || !managementKey) {
@@ -46,7 +39,6 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ authIndex: file.auth_index, method: "GET", url, header: { Authorization: "Bearer $TOKEN$", ...headers } }),
   }).then((response) => response.json());
-  const submitBatch = batchForwarder(upstreamBase, batchSpacingMs, batchCooldownMinMs, batchCooldownMaxMs);
   const probes = new Map();
   const probeUsage = async (file) => {
     if (!file || file.disabled || file.type !== "claude" || file.provider !== "claude") return undefined;
@@ -180,17 +172,7 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
   const server = createServer(async (request, response) => {
     try {
       if (!request.url.startsWith("/") || request.url.startsWith("//") || request.url.includes("\\")) return json(response, 400, { error: "invalid_path" });
-      const { pathname: path, search } = new URL(request.url, upstreamBase);
-      // A batch client can use the same base URL for Claude and Codex. Only
-      // Codex Responses share the batch slots. Never alias management URLs.
-      if (path.startsWith("/batch/v1/")) {
-        const apiPath = path.slice("/batch".length);
-        request.url = apiPath + search;
-        if (request.method === "POST" && (apiPath === "/v1/responses" || apiPath === "/v1/responses/compact")) {
-          return submitBatch(request, response);
-        }
-        return forward(request, response, upstreamBase);
-      }
+      const path = new URL(request.url, upstreamBase).pathname;
       if (path === "/healthz") return json(response, 200, { status: "ok" });
       if (/^\/v(?:0|8)\/management(?:\/|$)/.test(path) && !authenticated(request.headers, managementKey)) {
         return json(response, 401, { error: "unauthorized" });
@@ -416,86 +398,6 @@ function json(response, status, payload) {
   response.end(JSON.stringify(payload));
 }
 
-// Keep slow or rate-limited background work off the interactive path. Drain
-// uploads while waiting: unread socket data can hide a client disconnect.
-// The client owns retries. Never replay a streamed turn.
-function batchForwarder(upstreamBase, spacingMs, batchCooldownMinMs, batchCooldownMaxMs) {
-  const waiting = new Set();
-  let outstanding = 0;
-  let buffered = 0;
-  let active = 0;
-  let nextStart = 0;
-  let cooldownBackoffMs = 0;
-  let timer;
-
-  function pump() {
-    clearTimeout(timer);
-    if (!waiting.size || active >= BATCH_CONCURRENCY) return;
-    const delay = nextStart - Date.now();
-    if (delay > 0) {
-      timer = setTimeout(pump, delay);
-      return;
-    }
-    const job = waiting.values().next().value;
-    waiting.delete(job);
-    clearTimeout(job.timeout);
-    const { request, response, chunks } = job;
-    if (response.writableEnded || response.destroyed || request.socket.destroyed) return pump();
-    active++;
-    nextStart = Date.now() + spacingMs;
-    response.once("close", () => { active--; pump(); });
-    const upstream = forward(request, response, upstreamBase, Buffer.concat(chunks));
-    chunks.length = 0;
-    upstream.on("response", (incoming) => {
-      if (incoming.statusCode !== 429) {
-        cooldownBackoffMs = 0;
-        return;
-      }
-      const hint = incoming.headers["retry-after"];
-      const value = Array.isArray(hint) ? hint[0] : hint;
-      const ms = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value ?? "") - Date.now();
-      const hinted = Number.isFinite(ms) && ms > 0 ? ms : 0;
-      const cooldown = Math.min(batchCooldownMaxMs, Math.max(batchCooldownMinMs,
-        hinted || cooldownBackoffMs * 2 || batchCooldownMinMs));
-      cooldownBackoffMs = cooldown;
-      nextStart = Math.max(nextStart, Date.now() + cooldown);
-      pump();
-    });
-    pump();
-  }
-
-  return (request, response) => {
-    const busy = () => {
-      if (response.writableEnded || response.destroyed) return;
-      response.setHeader("Retry-After", String(Math.max(1, Math.ceil(
-        (Math.max(nextStart, Date.now() + spacingMs) - Date.now()) / 1000))));
-      json(response, 429, { error: { message: "Codex batch queue busy" } });
-    };
-    if (outstanding >= BATCH_REQUEST_LIMIT) return busy();
-    outstanding++;
-    const job = { request, response, chunks: [], timeout: setTimeout(busy, BATCH_WAIT_MS) };
-    let bytes = 0;
-    request.on("data", (chunk) => {
-      if (response.writableEnded || response.destroyed) return;
-      if (buffered + chunk.length > BATCH_BUFFER_BYTES) return busy();
-      bytes += chunk.length;
-      buffered += chunk.length;
-      job.chunks.push(chunk);
-    });
-    request.on("end", () => {
-      if (response.writableEnded || response.destroyed) return;
-      waiting.add(job);
-      pump();
-    });
-    response.once("close", () => {
-      clearTimeout(job.timeout);
-      buffered -= bytes;
-      outstanding--;
-      if (waiting.delete(job)) pump();
-    });
-  };
-}
-
 function forward(request, response, upstreamBase, body) {
   const upstream = httpRequest(new URL(request.url, upstreamBase), { method: request.method, headers: request.headers }, (incoming) => {
     response.writeHead(incoming.statusCode, incoming.headers);
@@ -506,7 +408,6 @@ function forward(request, response, upstreamBase, body) {
   response.on("close", () => upstream.destroy());
   if (body) upstream.end(body);
   else request.pipe(upstream);
-  return upstream;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

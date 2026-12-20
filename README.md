@@ -241,21 +241,6 @@ enables it again when that window resets, or as soon as no account has plan
 usage left, so credits are spent only then. Accounts you disable yourself are
 left alone. Remove the `model_provider` line to use Codex's own login again.
 
-For parallel evaluations, install the quota adapter and use its URL with
-`/batch/v1` as the Codex HTTP base URL (for example
-`http://127.0.0.1:8318/batch/v1`). Use the same proxy key and disable
-WebSockets for that client. For a tool that appends `/v1` itself, set the
-base to `http://127.0.0.1:8318/batch`. Claude requests under that base pass
-through normally.
-
-The adapter starts at most one batch Responses request every six seconds
-and runs at most two at once. It passes 429s back to the caller and applies
-bounded exponential backoff to subsequent batch starts for up to a minute.
-It accepts up to 12 batch requests
-and 64 MiB of request bodies in total. Overload or a minute in the queue
-returns a 429. Interactive clients keep their existing URL and never wait
-in this queue. All clients still share the provider's account limits.
-
 `claudex configure --no-dashboard` disables the dashboard and management API.
 
 ## Request logging (optional)
