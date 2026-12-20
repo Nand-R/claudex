@@ -248,9 +248,10 @@ WebSockets for that client. For a tool that appends `/v1` itself, set the
 base to `http://127.0.0.1:8318/batch`. Claude requests under that base pass
 through normally.
 
-The adapter starts at most one batch Responses request every three seconds
-and runs at most two at once. It passes 429s back to the caller and slows
-subsequent starts for up to a minute. It accepts up to 18 batch requests
+The adapter starts at most one batch Responses request every six seconds
+and runs at most two at once. It passes 429s back to the caller and applies
+bounded exponential backoff to subsequent batch starts for up to a minute.
+It accepts up to 12 batch requests
 and 64 MiB of request bodies in total. Overload or a minute in the queue
 returns a 429. Interactive clients keep their existing URL and never wait
 in this queue. All clients still share the provider's account limits.
