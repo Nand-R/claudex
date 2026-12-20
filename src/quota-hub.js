@@ -7,6 +7,8 @@ const STATUS_PATH = "/v0/management/quota-scheduler/status";
 const API_CALL_PATHS = new Set(["/v0/management/api-call", "/v8/management/requests/api-call"]);
 const MAX_OBSERVATION_AGE_MS = 15 * 60_000;
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_MODEL_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_MODEL_RETRIES = 2;
 const ROUTED_PROVIDERS = ["claude", "codex"];
 const MAX_CACHED_WINDOW_AGE_MS = 30 * 60_000;
 const REJECTED_STATUSES = new Set([401, 403]);
@@ -40,6 +42,15 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     body: JSON.stringify({ authIndex: file.auth_index, method: "GET", url, header: { Authorization: "Bearer $TOKEN$", ...headers } }),
   }).then((response) => response.json());
   const probes = new Map();
+  // Keep Codex turns from arriving as a burst while the only plan-safe account
+  // is cooling down. The paused account remains unavailable so this never turns
+  // a transient throttle into an automatic credit spend.
+  let modelQueue = Promise.resolve();
+  const enqueueModel = (task) => {
+    const run = modelQueue.then(task, task);
+    modelQueue = run.catch(() => {});
+    return run;
+  };
   const probeUsage = async (file) => {
     if (!file || file.disabled || file.type !== "claude" || file.provider !== "claude") return undefined;
     if (probes.has(file.auth_index)) return probes.get(file.auth_index);
@@ -195,6 +206,10 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
             return [file.name, await codexAccount(file) ?? unknownAccount("codex")];
           }));
         return json(response, 200, { accounts: Object.fromEntries(entries) });
+      }
+      if (request.method === "POST" && path === "/v1/responses") {
+        const body = await readBody(request, MAX_MODEL_BODY_BYTES);
+        return enqueueModel(() => forwardWithRetry(request, response, upstreamBase, body));
       }
       if (request.method === "POST" && API_CALL_PATHS.has(path)) {
         const body = await readBody(request);
@@ -382,12 +397,12 @@ function authenticated(headers, expected) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-async function readBody(request) {
+async function readBody(request, maxBytes = MAX_BODY_BYTES) {
   const chunks = [];
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw Object.assign(new Error("request body too large"), { code: "BODY_TOO_LARGE" });
+    if (size > maxBytes) throw Object.assign(new Error("request body too large"), { code: "BODY_TOO_LARGE" });
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -408,6 +423,43 @@ function forward(request, response, upstreamBase, body) {
   response.on("close", () => upstream.destroy());
   if (body) upstream.end(body);
   else request.pipe(upstream);
+}
+
+function forwardWithRetry(request, response, upstreamBase, body, attempt = 0) {
+  return new Promise((resolve) => {
+    const upstream = httpRequest(new URL(request.url, upstreamBase), { method: request.method, headers: request.headers }, (incoming) => {
+      if (incoming.statusCode === 429 && attempt < MAX_MODEL_RETRIES) {
+        const delay = retryDelayMs(incoming.headers["retry-after"]);
+        incoming.resume();
+        incoming.once("end", () => {
+          if (response.destroyed) return resolve();
+          const timer = setTimeout(() => resolve(forwardWithRetry(request, response, upstreamBase, body, attempt + 1)), delay);
+          timer.unref?.();
+        });
+        return;
+      }
+      response.writeHead(incoming.statusCode, incoming.headers);
+      incoming.on("error", () => response.destroy());
+      incoming.on("end", resolve);
+      incoming.pipe(response);
+    });
+    upstream.on("error", () => {
+      if (!response.headersSent) json(response, 502, { error: "proxy_unavailable" });
+      else response.destroy();
+      resolve();
+    });
+    response.on("close", () => upstream.destroy());
+    upstream.end(body);
+  });
+}
+
+function retryDelayMs(value) {
+  if (Array.isArray(value)) value = value[0];
+  if (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim())) {
+    return Math.min(60_000, Math.max(0, Number(value) * 1000));
+  }
+  const date = Date.parse(value ?? "");
+  return Number.isFinite(date) ? Math.min(60_000, Math.max(0, date - Date.now())) : 1_000;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

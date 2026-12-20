@@ -157,6 +157,23 @@ test("Codex integration routes through the proxy, keeps other settings, and is i
     'model_provider = "claudex"', 'model = "gpt-6.3-astra"', "",
     "[mcp_servers.keep]", 'command = "keep"', "",
     "[model_providers.claudex]", 'name = "Claudex"', 'base_url = "http://127.0.0.1:18418/v1"',
-    'wire_api = "responses"', "supports_websockets = true", `experimental_bearer_token = "${proxyKey}"`, "",
+    'wire_api = "responses"', "supports_websockets = false", `experimental_bearer_token = "${proxyKey}"`, "",
   ].join("\n"));
+});
+
+test("Codex integration uses the local quota adapter when it matches the proxy", async (t) => {
+  const root = await temporaryRoot(t);
+  const paths = resolvePaths({ env: { CLAUDEX_HOME: root }, home: root, platform: "linux" });
+  await writeProxyConfig(paths, fixtureManifest(), { port: 18418 });
+  const { atomicWrite } = await import("../src/util.js");
+  await atomicWrite(paths.hubConfig, JSON.stringify({
+    host: "127.0.0.1", port: 18419, authDir: paths.authDir, managementKey: "hub-key", upstreamUrl: "http://127.0.0.1:18418",
+  }));
+  const configPath = join(root, "config.toml");
+  await writeFile(configPath, "model = \"gpt-6.3-astra\"\n", { mode: 0o600 });
+
+  await integrate(paths, fixtureManifest(), "codex", { path: configPath });
+  const text = await readFile(configPath, "utf8");
+  assert.match(text, /base_url = \"http:\/\/127\.0\.0\.1:18419\/v1\"/);
+  assert.match(text, /supports_websockets = false/);
 });

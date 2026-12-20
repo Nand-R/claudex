@@ -36,12 +36,16 @@ export async function integrate(paths, manifest, target, { path, home = paths.us
 // in the pool serves it and an exhausted one fails over like a Claude account.
 export async function integrateCodex(paths, configPath) {
   const summary = await readProxySummary(paths.proxyConfig);
+  const providerUrl = await codexProviderUrl(paths, summary);
   const provider = [
     "[model_providers.claudex]",
     'name = "Claudex"',
-    `base_url = ${JSON.stringify(`http://${summary.host}:${summary.port}/v1`)}`,
+    `base_url = ${JSON.stringify(`${providerUrl}/v1`)}`,
     'wire_api = "responses"',
-    "supports_websockets = true",
+    // The quota adapter queues HTTP responses and honors Retry-After. WebSockets
+    // cannot be held safely while an account is cooling down, so keep Codex on
+    // the retryable HTTP transport.
+    "supports_websockets = false",
     `experimental_bearer_token = ${JSON.stringify(await readProxyKey(paths.proxyConfig))}`,
   ];
   const text = await exists(configPath) ? await readFile(configPath, "utf8") : "";
@@ -59,6 +63,13 @@ export async function integrateCodex(paths, configPath) {
   const backup = await exists(configPath) ? await backupFile(paths, configPath) : undefined;
   await atomicWrite(configPath, next, 0o600);
   return { target: "codex", path: configPath, backup };
+}
+
+async function codexProviderUrl(paths, summary) {
+  const proxyUrl = `http://${summary.host}:${summary.port}`;
+  if (!(await exists(paths.hubConfig))) return proxyUrl;
+  const hub = await readQuotaHubConfig(paths.hubConfig);
+  return hub.upstreamUrl === proxyUrl ? `http://${hub.host}:${hub.port}` : proxyUrl;
 }
 
 export async function integrateT3(paths, manifest, configPath, { includeHub = false, removeHub = false } = {}) {

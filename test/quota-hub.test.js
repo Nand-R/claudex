@@ -172,6 +172,36 @@ test("forwarded model requests keep their body, authentication, version headers 
   assert.equal(calls[0].authorization, "Bearer original-proxy-key");
 });
 
+test("Codex response requests retry a cooldown and serialize concurrent turns", async (t) => {
+  let attempts = 0;
+  let active = 0;
+  let peak = 0;
+  const backend = createServer(async (request, response) => {
+    for await (const _ of request);
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    attempts += 1;
+    if (attempts === 1) {
+      response.writeHead(429, { "Retry-After": "0" });
+      response.end('{"error":"cooldown"}');
+    } else {
+      response.end('{"ok":true}');
+    }
+    active -= 1;
+  });
+  const upstreamUrl = await listen(t, backend);
+  const hub = await listen(t, createQuotaHub({ upstreamUrl, managementKey }));
+  const request = () => fetch(hub + "/v1/responses", {
+    method: "POST", headers: { Authorization: "Bearer model-key", "Content-Type": "application/json" },
+    body: '{"model":"gpt-6.3-astra","input":"ok"}',
+  });
+  const responses = await Promise.all([request(), request()]);
+  assert.deepEqual(await Promise.all(responses.map((response) => response.json())), [{ ok: true }, { ok: true }]);
+  assert.equal(peak, 1);
+  assert.equal(attempts, 3);
+});
+
 test("HTTP and WebSocket paths cannot escape the configured upstream", async (t) => {
   let escaped = 0;
   const other = createServer((_request, response) => { escaped++; response.end("escaped"); });
