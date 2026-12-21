@@ -65,6 +65,28 @@ test("T3 integration restores native models, clears legacy overrides, and protec
   if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o600);
 });
 
+test("T3 integration registers compatibility aliases alongside native models", async (t) => {
+  const root = await temporaryRoot(t);
+  const manifest = {
+    ...fixtureManifest(),
+    compatibility: {
+      ...fixtureManifest().compatibility,
+      claudeModelAliases: [{ name: "claude-opus-5-5", alias: "claude-opus-5-6" }],
+    },
+  };
+  const paths = resolvePaths({ env: { CLAUDEX_HOME: root }, home: root, platform: "linux" });
+  await writeProxyConfig(paths, manifest, { port: 18418 });
+  const configPath = join(root, "t3-alias.json");
+  await writeFile(configPath, JSON.stringify({ providerInstances: { claudeAgent: { environment: [], config: { customModels: [] } } } }));
+  await integrateT3(paths, manifest, configPath);
+  const config = JSON.parse(await readFile(configPath, "utf8"));
+  assert.deepEqual(config.providerInstances.claudeAgent.config.customModels, [
+    "claude-opus-5",
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+  ]);
+});
+
 test("unknown T3 schema fails before writing", async (t) => {
   const root = await temporaryRoot(t);
   const manifest = fixtureManifest();

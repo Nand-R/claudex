@@ -68,7 +68,9 @@ Claude Code's `--model` flag using the upstream ID for one session and forwards 
 unchanged. An explicit later `--model` flag can override the named choice. It
 preserves Claude Code's exit status and leaves installed routing and integrations
 unchanged. All configured models use native Claude OAuth.
-`claudex claude` launches with Claude Code's normal default model.
+`claudex claude` launches with Claude Code's normal default model. When T3 selects
+`claude-opus-5-6` before CLIProxyAPI advertises a native route, Claudex keeps that
+client name and routes it through the verified Opus 5.5 compatibility alias.
 
 ### After upgrading
 
@@ -159,11 +161,11 @@ Code releases are used immediately and retain the Tool Search override required
 for a custom proxy URL; `doctor` warns when a release has not yet been added to
 the validation matrix.
 
-Claudex 0.8.0 bundles official CLIProxyAPI `v8.0.28`, supporting the current v8
-management dashboard and the v0 API used by existing clients. Native Opus 5.5
-passed live text and Read-tool sessions through Claude Code 2.1.300. All five
-platform archives and executable checksums are verified. Prior validation
-versions remain in the manifest.
+Claudex 0.9.0 bundles official CLIProxyAPI `v8.1.35`, supporting the current v8
+management dashboard and the v0 API used by existing clients. Claude Code
+2.1.354 is in the tested compatibility matrix. All five platform archives and
+executable checksums are verified. Prior validation versions remain in the
+manifest.
 
 On Linux, `claudex hub --install` installs a small loopback adapter for the stock
 management API and backs up an existing legacy hub. It requests full Claude usage

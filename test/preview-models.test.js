@@ -11,6 +11,12 @@ import { writeProxyConfig } from "../src/config.js";
 import { saveState } from "../src/state.js";
 import { temporaryRoot } from "../test-support/helpers.js";
 
+test("invalid Claude compatibility aliases are rejected", async () => {
+  const manifest = await loadManifest();
+  manifest.compatibility.claudeModelAliases = [{ name: "claude-opus-5-5", alias: "claude-opus-5-5" }];
+  assert.throws(() => validateManifest(manifest), /redundant compatibility.claudeModelAliases/);
+});
+
 test("preview model preparation preserves working routes and distinguishes catalog readiness", async (t) => {
   const manifest = await loadManifest();
   manifest.models.opus55.preview = true;

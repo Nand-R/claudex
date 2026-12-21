@@ -18,6 +18,27 @@ test("stable channel keeps every model on its native Claude route", async () => 
   for (const model of Object.values(stable.models)) assert.equal(model.alias, model.upstream);
 });
 
+test("proxy config publishes compatibility aliases for new Claude model names", async (t) => {
+  const root = await temporaryRoot(t);
+  const aliasedManifest = {
+    ...manifest,
+    compatibility: {
+      ...manifest.compatibility,
+      claudeModelAliases: [{ name: "claude-opus-5-5", alias: "claude-opus-5-6", displayName: "Claude Opus 5.6 (compatibility route)" }],
+    },
+  };
+  const paths = resolvePaths({ env: { CLAUDEX_HOME: root }, home: root, platform: "linux" });
+  await writeProxyConfig(paths, aliasedManifest);
+  const config = await readFile(paths.proxyConfig, "utf8");
+  assert.ok(config.includes(`oauth:
+  model-alias:
+    claude:
+      - name: "claude-opus-5-5"
+        alias: "claude-opus-5-6"
+        fork: true`));
+  assert.match(config, /display-name: "Claude Opus 5.6 \(compatibility route\)"/);
+});
+
 test("setup config is loopback-only and preserves its generated key", async (t) => {
   const root = await temporaryRoot(t);
   const paths = resolvePaths({ env: { CLIPROXY_OAUTH_HOME: root }, home: root, platform: "linux" });

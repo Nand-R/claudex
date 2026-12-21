@@ -28,7 +28,30 @@ export function validateManifest(manifest) {
   if (!Array.isArray(testedClaude) || testedClaude.length === 0) {
     throw new Error("channel manifest must contain a tested Claude Code version");
   }
+  claudeModelAliases(manifest);
   return manifest;
+}
+
+export function claudeModelAliases(manifest) {
+  const aliases = manifest.compatibility?.claudeModelAliases ?? [];
+  if (!Array.isArray(aliases)) throw new Error("channel manifest has invalid compatibility.claudeModelAliases");
+  const seen = new Set();
+  return aliases.map((entry, index) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+        typeof entry.name !== "string" || !entry.name ||
+        typeof entry.alias !== "string" || !entry.alias ||
+        (entry.displayName !== undefined && (typeof entry.displayName !== "string" || !entry.displayName))) {
+      throw new Error(`channel manifest has invalid compatibility.claudeModelAliases[${index}]`);
+    }
+    if (entry.name === entry.alias) {
+      throw new Error(`channel manifest has redundant compatibility.claudeModelAliases[${index}]`);
+    }
+    if (seen.has(entry.alias)) {
+      throw new Error(`channel manifest has duplicate compatibility.claudeModelAliases alias: ${entry.alias}`);
+    }
+    seen.add(entry.alias);
+    return { name: entry.name, alias: entry.alias, ...(entry.displayName ? { displayName: entry.displayName } : {}) };
+  });
 }
 
 export function assetForPlatform(manifest, target) {
