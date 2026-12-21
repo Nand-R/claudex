@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
 import { platformKey } from "./paths.js";
+import { claudeModelAliases } from "./manifest.js";
 import { atomicWrite, ensureDir, exists, randomSecret, sha256File } from "./util.js";
 
 export async function writeProxyConfig(paths, manifest, { port = 8317, ...overrides } = {}) {
@@ -48,6 +49,7 @@ export function renderProxyConfig({ paths, manifest, port, proxyKey, dashboard =
   if (dashboard && !managementKey) throw new Error("dashboard requires a management key");
   if (!["round-robin", "fill-first"].includes(strategy)) throw new Error("unsupported routing strategy");
   const claudeCodeVersion = manifest.compatibility.claudeCode.tested.at(-1);
+  const modelAliases = claudeModelAliases(manifest);
   const server = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(serverId)
     ? `\nserver:\n  server-id: ${serverId}\n` : "";
   return `# Managed by Claudex. Edit through the package, not in place.
@@ -86,7 +88,20 @@ routing:
 
 claude-header-defaults:
   user-agent: ${yamlString(`claude-cli/${claudeCodeVersion} (external, cli)`)}
-${requestLog ? renderRequestLog(paths, !tapPaused) : ""}${server}`;
+${renderClaudeModelAliases(modelAliases)}${requestLog ? renderRequestLog(paths, !tapPaused) : ""}${server}`;
+}
+
+function renderClaudeModelAliases(aliases) {
+  if (aliases.length === 0) return "";
+  return `
+oauth:
+  model-alias:
+    claude:
+${aliases.map(({ name, alias, displayName }) => `      - name: ${yamlString(name)}
+        alias: ${yamlString(alias)}
+        fork: true${displayName ? `
+        display-name: ${yamlString(displayName)}` : ""}`).join("\n")}
+`;
 }
 
 // claudex-tap only copies traffic to the collector's socket and never changes

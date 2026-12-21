@@ -4,6 +4,7 @@ import { atomicWrite, ensureDir, exists, readJson } from "./util.js";
 import { claudeEnvironment, writeClaudeWrapper } from "./wrapper.js";
 import { readProxyKey, readProxyOptions, readProxySummary, readQuotaHubConfig } from "./config.js";
 import { managementEndpoint } from "./hub.js";
+import { claudeModelAliases } from "./manifest.js";
 
 const legacyModelOverrides = new Set([
   "ANTHROPIC_MODEL",
@@ -88,7 +89,10 @@ export async function integrateT3(paths, manifest, configPath, { includeHub = fa
     throw new Error("unsupported T3 Code config: Claude customModels must contain model names");
   }
   const env = await claudeEnvironment(paths);
-  const models = Object.values(manifest.models).map((model) => model.upstream);
+  const models = [
+    ...Object.values(manifest.models).map((model) => model.upstream),
+    ...claudeModelAliases(manifest).map((model) => model.alias),
+  ];
   const customModels = (provider.config?.customModels ?? []).filter((model) => !retiredModels.has(model));
   provider.config = {
     ...(provider.config ?? {}),
