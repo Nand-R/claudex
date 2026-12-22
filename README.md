@@ -163,7 +163,7 @@ the validation matrix.
 
 Claudex 0.9.0 bundles official CLIProxyAPI `v8.1.35`, supporting the current v8
 management dashboard and the v0 API used by existing clients. Claude Code
-2.1.354 is in the tested compatibility matrix. All five platform archives and
+2.1.355 is in the tested compatibility matrix. All five platform archives and
 executable checksums are verified. Prior validation versions remain in the
 manifest.
 
