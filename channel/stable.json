@@ -98,7 +98,8 @@
         "2.1.300",
         "2.1.326",
         "2.1.347",
-        "2.1.354"
+        "2.1.354",
+        "2.1.355"
       ],
       "requiredCapabilities": [
         "--append-system-prompt"
