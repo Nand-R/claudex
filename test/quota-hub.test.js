@@ -29,7 +29,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], probeResponse, usageResponse) {
+async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], probeResponse, usageResponse, clock = () => now) {
   const calls = [];
   const backend = createServer(async (request, response) => {
     const chunks = [];
@@ -56,7 +56,7 @@ async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], pr
     } else response.end(body || '{"original":true}');
   });
   const upstreamUrl = await listen(t, backend);
-  const server = createQuotaHub({ upstreamUrl, managementKey, now: () => now });
+  const server = createQuotaHub({ upstreamUrl, managementKey, now: clock });
   const hub = await listen(t, server);
   const apiCall = (payload, key = managementKey, path = "/v8/management/requests/api-call") => fetch(hub + path, {
     method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
@@ -257,8 +257,30 @@ test("an idle account with a throttled usage endpoint obtains fresh quota from o
   const probe = JSON.parse(probes[0].body);
   assert.equal(probe.authIndex, "idle");
   assert.equal(JSON.parse(probe.data).max_tokens, 1);
-  await (await quota("idle")).json();
-  assert.equal(calls.filter((call) => JSON.parse(call.body || '{}').url === "https://api.anthropic.com/v1/messages").length, 2, "completed probes are not cached");
+});
+
+test("T3 polling an idle throttled account reuses a probe for five minutes and keeps its observed time", async (t) => {
+  let clock = now;
+  const headers = Object.fromEntries(Object.entries(observed("probe", 0.25).quota.signals).map(([key, value]) => [key, [value]]));
+  const { quota, calls } = await fixture(t, [observed("idle", 0.1, { quota: undefined })],
+    { status_code: 200, header: headers, body: "{}" }, undefined, () => clock);
+  const observedAt = [];
+  for (let minute = 0; minute < 10; minute++) {
+    clock = new Date(now.getTime() + minute * 60_000);
+    const result = await (await quota("idle")).json();
+    assert.equal(result.header["X-Claudex-Quota-Source"][0], "model-probe");
+    observedAt.push(result.header["X-Claudex-Quota-Observed-At"][0]);
+  }
+  const probes = calls.filter((call) => JSON.parse(call.body || "{}").url === "https://api.anthropic.com/v1/messages").length;
+  assert.equal(probes, 2, `10 polls over 10 minutes sent ${probes} Haiku probes`);
+  const fiveMinutesLater = new Date(now.getTime() + 5 * 60_000).toISOString();
+  assert.deepEqual(observedAt, [...Array(5).fill(now.toISOString()), ...Array(5).fill(fiveMinutesLater)]);
+});
+
+test("failed probes are not reused", async (t) => {
+  const { quota, calls } = await fixture(t, [observed("idle", 0.1, { quota: undefined })]);
+  for (let poll = 0; poll < 2; poll++) assert.equal((await (await quota("idle")).json()).status_code, 429);
+  assert.equal(calls.filter((call) => JSON.parse(call.body || "{}").url === "https://api.anthropic.com/v1/messages").length, 2);
 });
 
 test("quota-exhausted model responses can still report valid usage headers", async (t) => {
