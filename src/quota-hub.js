@@ -9,6 +9,9 @@ const MAX_OBSERVATION_AGE_MS = 15 * 60_000;
 const MAX_BODY_BYTES = 1024 * 1024;
 const ROUTED_PROVIDERS = ["claude", "codex"];
 const MAX_CACHED_WINDOW_AGE_MS = 30 * 60_000;
+// Routing passes run every 30 s. After a failed or rejected read, an account is not read or probed
+// again for this long: 12 reads an hour instead of 120, while routing still recovers within minutes.
+const FAILED_READ_BACKOFF_MS = 5 * 60_000;
 const REJECTED_STATUSES = new Set([401, 403]);
 const NOT_STARTED = Object.freeze({ used_percent: 0, known: true, hard_limited: false });
 // Claude refuses with 429 once a plan limit is used up, so failover already protects it.
@@ -82,12 +85,16 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
   // Returns the weekly window (without reset_at when not started), null when the credential is
   // rejected, or undefined when the read failed and may succeed on a later pass.
   const weeklyWindows = new Map();
+  // Failed reads are kept apart from windows, so a failure can never be mistaken for one.
+  const failedReads = new Map();
   const weeklyWindow = async (file) => {
     const cached = weeklyWindows.get(file.name);
     const usable = cached && (!cached.window.reset_at || Date.parse(cached.window.reset_at) > now().getTime());
     const seen = file.type === "claude" ? schedulerAccount("claude", observedClaudeUsage(file, now()) ?? {}, "") : observedCodexUsage(file, now());
     const observed = routingWindow(seen?.seven_day ?? seen?.weekly, seen?.five_hour, now());
     if (!observed && usable && now().getTime() - cached.at < MAX_CACHED_WINDOW_AGE_MS) return cached.window;
+    const failed = failedReads.get(file.name);
+    if (!observed && failed && now().getTime() - failed.at < FAILED_READ_BACKOFF_MS) return failed.rejected ? null : usable ? cached.window : undefined;
     let window = observed;
     if (!window && file.type === "claude") {
       try {
@@ -110,7 +117,10 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
       const account = await codexAccount(file);
       window = account && routingWindow(account.weekly ?? NOT_STARTED, account.five_hour, now());
     }
-    if (window) weeklyWindows.set(file.name, { window, at: now().getTime() });
+    if (window) {
+      weeklyWindows.set(file.name, { window, at: now().getTime() });
+      failedReads.delete(file.name);
+    } else failedReads.set(file.name, { rejected: window === null, at: now().getTime() });
     return window === undefined && usable ? cached.window : window;
   };
   // Built-in priority routing sends new work to the highest priority, failing over on cooldowns.
