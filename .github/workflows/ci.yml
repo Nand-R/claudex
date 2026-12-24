@@ -12,10 +12,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS arm64 runners often queue 5-15 min on GitHub, so PRs skip macOS and it
+        # runs on main (and on manual dispatch) instead. Linux covers POSIX on PRs.
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         node: [20, 24]
-        # Node-version coverage comes from Linux and Windows; macOS runners are the
-        # scarcest GitHub-hosted pool, so one macOS job covers the platform.
+        # Node-version coverage comes from Linux and Windows; one macOS job covers the platform.
         exclude:
           - os: macos-latest
             node: 20
