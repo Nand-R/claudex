@@ -2,6 +2,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// Tests share the user's systemd and launchd with the live proxy. Any real systemctl or
+// launchctl call from a test, or from a CLI it spawns, now throws instead.
+process.env.CLAUDEX_FORBID_SERVICE_MANAGER = "1";
+
 export async function temporaryRoot(t) {
   const root = await mkdtemp(join(tmpdir(), "claudex-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
