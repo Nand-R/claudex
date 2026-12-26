@@ -2,7 +2,8 @@ import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { readProxyOptions, readProxySummary, readQuotaHubConfig } from "./config.js";
 import { assertOwnedProxy } from "./shared.js";
-import { atomicWrite, exists, run, sleep, withFileLock } from "./util.js";
+import { serviceManager } from "./service.js";
+import { atomicWrite, exists, sleep, withFileLock } from "./util.js";
 
 // Only explicitly installed adapters replace the official management endpoint.
 export async function managementEndpoint(paths) {
@@ -15,9 +16,14 @@ export async function managementEndpoint(paths) {
   return { url: upstreamUrl, keyFile: paths.dashboardKey };
 }
 
-export async function installQuotaHub(paths, manifest, { platform = process.platform, port, runCommand = run, fetchImpl = fetch } = {}) {
+export async function installQuotaHub(paths, manifest, { platform = process.platform, port, runCommand, fetchImpl = fetch } = {}) {
   await assertOwnedProxy(paths);
-  if (platform !== "linux") throw new Error("quota hub installation currently requires a Linux user service");
+  const manager = serviceManager(paths, { platform, runCommand });
+  if (manager.kind !== "systemd") {
+    throw new Error(manager.kind === "none" && manager.reason === "isolated"
+      ? `quota hub: ${manager.note}`
+      : "quota hub installation currently requires a Linux user service");
+  }
   return withFileLock(paths.lockFile, async () => {
     if (!(await readProxyOptions(paths.proxyConfig)).dashboard) throw new Error("enable the dashboard before installing the quota adapter");
     const proxy = await readProxySummary(paths.proxyConfig);
@@ -57,9 +63,9 @@ WantedBy=default.target
     }
     try {
       for (const [path, content] of files) await atomicWrite(path, content, 0o600);
-      await runCommand("systemctl", ["--user", "daemon-reload"]);
-      await runCommand("systemctl", ["--user", "enable", paths.hubServiceName]);
-      await runCommand("systemctl", ["--user", "restart", paths.hubServiceName]);
+      await manager.run("systemctl", ["--user", "daemon-reload"]);
+      await manager.run("systemctl", ["--user", "enable", paths.hubServiceName]);
+      await manager.run("systemctl", ["--user", "restart", paths.hubServiceName]);
       let ready = false;
       for (let attempt = 0; attempt < 20; attempt += 1) {
         try {
@@ -76,8 +82,8 @@ WantedBy=default.target
         if (file.content !== undefined) await atomicWrite(file.path, file.content, 0o600);
         else await rm(file.path, { force: true });
       }
-      await runCommand("systemctl", ["--user", "daemon-reload"]).catch(() => {});
-      await runCommand("systemctl", ["--user", previous.at(-1).content ? "restart" : "stop", paths.hubServiceName]).catch(() => {});
+      await manager.run("systemctl", ["--user", "daemon-reload"]).catch(() => {});
+      await manager.run("systemctl", ["--user", previous.at(-1).content ? "restart" : "stop", paths.hubServiceName]).catch(() => {});
       throw error;
     }
     return { url: `http://127.0.0.1:${hubPort}`, backup };

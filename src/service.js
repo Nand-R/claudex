@@ -2,10 +2,31 @@ import { readFile } from "node:fs/promises";
 import { atomicWrite, ensureDir, exists, run } from "./util.js";
 import { dirname } from "node:path";
 
-export async function installService(paths, { platform = process.platform, runCommand = run } = {}) {
-  if (platform === "linux") return installSystemd(paths, runCommand);
-  if (platform === "darwin") return installLaunchd(paths, runCommand);
-  return { kind: "none", installed: false, note: "automatic user services are not supported on this platform" };
+export const ISOLATED_SERVICE_NOTE = "service not managed in isolated mode";
+
+/**
+ * @typedef {{ kind: "systemd" | "launchd", run: typeof run }
+ *   | { kind: "none", reason: "isolated" | "unsupported", note: string }} ServiceManager
+ */
+
+// The only source of a service-manager runner. An isolated root (CLAUDEX_HOME or
+// CLIPROXY_OAUTH_HOME) shares systemd and launchd with the live installation, so it never
+// gets the real systemctl or launchctl; only an explicitly injected runner can stand in.
+/** @returns {ServiceManager} */
+export function serviceManager(paths, { platform = process.platform, runCommand } = {}) {
+  const injected = typeof runCommand === "function" && runCommand !== run;
+  if (paths.isolated && !injected) return { kind: "none", reason: "isolated", note: ISOLATED_SERVICE_NOTE };
+  const runner = injected ? runCommand : run;
+  if (platform === "linux") return { kind: "systemd", run: runner };
+  if (platform === "darwin") return { kind: "launchd", run: runner };
+  return { kind: "none", reason: "unsupported", note: "automatic user services are not supported on this platform" };
+}
+
+export async function installService(paths, options = {}) {
+  const manager = serviceManager(paths, options);
+  if (manager.kind === "systemd") return installSystemd(paths, manager.run);
+  if (manager.kind === "launchd") return installLaunchd(paths, manager.run);
+  return { kind: "none", installed: false, note: manager.note };
 }
 
 async function installSystemd(paths, runCommand) {
@@ -67,53 +88,56 @@ async function installLaunchd(paths, runCommand) {
   return { kind: "launchd", installed: true, path: paths.launchdPlist };
 }
 
-export async function restartService(paths, { platform = process.platform, runCommand = run } = {}) {
-  if (platform === "linux" && (await exists(paths.systemdUnit))) {
+export async function restartService(paths, options = {}) {
+  const manager = serviceManager(paths, options);
+  if (manager.kind === "systemd" && (await exists(paths.systemdUnit))) {
     // Existing quota hubs depend on the proxy; restart them with it without rewriting their setup.
     const services = [paths.serviceName];
     if (await exists(paths.hubSystemdUnit)) services.push(paths.hubServiceName);
     // Units from older claudex versions pick up current settings on restart.
-    if (await writeSystemdUnit(paths)) await runCommand("systemctl", ["--user", "daemon-reload"]);
-    await runCommand("systemctl", ["--user", "restart", ...services]);
-    return true;
+    if (await writeSystemdUnit(paths)) await manager.run("systemctl", ["--user", "daemon-reload"]);
+    await manager.run("systemctl", ["--user", "restart", ...services]);
+    return { restarted: true };
   }
-  if (platform === "darwin" && (await exists(paths.launchdPlist))) {
-    await runCommand("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${paths.launchdLabel}`]);
-    return true;
+  if (manager.kind === "launchd" && (await exists(paths.launchdPlist))) {
+    await manager.run("launchctl", ["kickstart", "-k", `gui/${process.getuid()}/${paths.launchdLabel}`]);
+    return { restarted: true };
   }
-  return false;
+  return { restarted: false, note: manager.note };
 }
 
-export async function stopService(paths, { platform = process.platform, runCommand = run } = {}) {
-  if (platform === "linux" && (await exists(paths.systemdUnit))) {
-    await runCommand("systemctl", ["--user", "stop", paths.serviceName], { allowFailure: true });
-    return true;
+export async function stopService(paths, options = {}) {
+  const manager = serviceManager(paths, options);
+  if (manager.kind === "systemd" && (await exists(paths.systemdUnit))) {
+    await manager.run("systemctl", ["--user", "stop", paths.serviceName], { allowFailure: true });
+    return { stopped: true };
   }
-  if (platform === "darwin" && (await exists(paths.launchdPlist))) {
-    await runCommand("launchctl", ["bootout", `gui/${process.getuid()}`, paths.launchdPlist], {
+  if (manager.kind === "launchd" && (await exists(paths.launchdPlist))) {
+    await manager.run("launchctl", ["bootout", `gui/${process.getuid()}`, paths.launchdPlist], {
       allowFailure: true,
     });
-    return true;
+    return { stopped: true };
   }
-  return false;
+  return { stopped: false, note: manager.note };
 }
 
-export async function serviceStatus(paths, { platform = process.platform, runCommand = run } = {}) {
-  if (platform === "linux" && (await exists(paths.systemdUnit))) {
-    const result = await runCommand("systemctl", ["--user", "is-active", paths.serviceName], {
+export async function serviceStatus(paths, options = {}) {
+  const manager = serviceManager(paths, options);
+  if (manager.kind === "systemd" && (await exists(paths.systemdUnit))) {
+    const result = await manager.run("systemctl", ["--user", "is-active", paths.serviceName], {
       allowFailure: true,
     });
     return { kind: "systemd", installed: true, active: result.stdout.trim() === "active" };
   }
-  if (platform === "darwin" && (await exists(paths.launchdPlist))) {
-    const result = await runCommand(
+  if (manager.kind === "launchd" && (await exists(paths.launchdPlist))) {
+    const result = await manager.run(
       "launchctl",
       ["print", `gui/${process.getuid()}/${paths.launchdLabel}`],
       { allowFailure: true },
     );
     return { kind: "launchd", installed: true, active: result.code === 0 };
   }
-  return { kind: "none", installed: false, active: false };
+  return { kind: "none", installed: false, active: false, ...(manager.note ? { note: manager.note } : {}) };
 }
 
 function systemdValue(value) {

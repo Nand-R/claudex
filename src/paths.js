@@ -36,6 +36,10 @@ export function resolvePaths({ env = process.env, platform = process.platform, h
     binDir = join(userHome, ".local", "bin");
   }
 
+  // An isolated root shares the user's systemd and launchd with the live installation,
+  // so its service files stay inside the root instead of replacing the live units.
+  const systemdDir = isolated ? join(isolated, "systemd", "user") : join(userHome, ".config", "systemd", "user");
+  const launchAgentsDir = isolated ? join(isolated, "LaunchAgents") : join(userHome, "Library", "LaunchAgents");
   const executable = platform === "win32" ? "cli-proxy-api.exe" : "cli-proxy-api";
   return {
     userHome,
@@ -61,10 +65,10 @@ export function resolvePaths({ env = process.env, platform = process.platform, h
     backupsDir: join(stateDir, "backups"),
     serviceName: `${namespace}.service`,
     launchdLabel: `com.kanaliseren.${namespace}`,
-    systemdUnit: join(userHome, ".config", "systemd", "user", `${namespace}.service`),
+    systemdUnit: join(systemdDir, `${namespace}.service`),
     hubServiceName: `${namespace}-hub.service`,
-    hubSystemdUnit: join(userHome, ".config", "systemd", "user", `${namespace}-hub.service`),
-    launchdPlist: join(userHome, "Library", "LaunchAgents", `com.kanaliseren.${namespace}.plist`),
+    hubSystemdUnit: join(systemdDir, `${namespace}-hub.service`),
+    launchdPlist: join(launchAgentsDir, `com.kanaliseren.${namespace}.plist`),
   };
 }
 

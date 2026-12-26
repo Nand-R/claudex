@@ -30,7 +30,7 @@ export async function configure(paths, manifest, options = {}) {
     }
     try {
       await writeProxyConfig(paths, manifest, { port, ...settings });
-      const restarted = await restartService(paths, options);
+      const { restarted } = await restartService(paths, options);
       if (restarted) await waitForProxy(paths, port, options.fetchImpl ?? fetch);
       return { ...(await dashboardSummary(paths)), restarted };
     } catch (error) {

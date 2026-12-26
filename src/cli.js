@@ -119,7 +119,9 @@ export async function main(argv = process.argv.slice(2), io = console) {
     io.log(`Installed ${result.release.version} (${result.release.sha256.slice(0, 12)}).`);
     io.log(`Config: ${result.config}`);
     io.log(`Claude wrapper: ${result.wrapper}`);
-    if (!result.service.installed) io.log("Service was not installed; start the proxy before live use.");
+    if (!result.service.installed) {
+      io.log(`Service was not installed${result.service.note ? ` (${result.service.note})` : ""}; start the proxy before live use.`);
+    }
     io.log("Next: claudex login claude");
     return 0;
   }
