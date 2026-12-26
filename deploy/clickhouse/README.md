@@ -155,9 +155,12 @@ metadata.
 - every string field of a usage or request row is redacted (`source` can fall
   back to the client API key, `session_id` can carry a client header);
 - the known-secret set only grows, so a credential file read mid-rewrite or a
-  rotated OAuth token is never forgotten; files are re-checked every 5 s;
+  rotated OAuth token is never forgotten; files are re-checked every 5 s, and
+  only files whose identity, mtime or size changed (or that were modified
+  within 2 s of their last read, or failed to read) are read again;
   binary files (any NUL byte), such as the proxy's `kv.db` in the auth
   directory, are skipped, since their fragments would grow the set without end;
+  a NUL in the first 8 KiB skips the file without reading the rest;
 - captures are capped (64 MiB per request, 512 MiB in flight), the ClickHouse
   client ignores redirects and proxy variables, and ClickHouse error text, which
   can quote rejected rows, is not logged;
