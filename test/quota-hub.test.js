@@ -406,3 +406,78 @@ test("paused Codex accounts resume when no account has plan usage left", async (
   await server.routeByExpiry();
   assert.deepEqual(priorityPatches(calls).filter((patch) => "disabled" in patch), [{ name: "codex-plus.json", disabled: false, note: "" }]);
 });
+
+// A hub whose upstream is a function: upstream(path, payload, signal) returns a JSON body or throws.
+async function stubbedHub(t, upstream) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const payload = init.body ? JSON.parse(init.body) : undefined;
+    calls.push(payload?.url ?? url.pathname);
+    const body = await upstream(url.pathname, payload, init.signal);
+    return new Response(JSON.stringify(body), { status: body?.status ?? 200 });
+  };
+  const hub = await listen(t, createQuotaHub({ upstreamUrl: "http://127.0.0.1:1", managementKey, now: () => now, fetchImpl }));
+  const status = async () => {
+    const response = await fetch(`${hub}/v0/management/quota-scheduler/status`, { headers: { Authorization: `Bearer ${managementKey}` } });
+    return { status: response.status, body: await response.json() };
+  };
+  return { calls, status, reads: () => calls.filter((call) => call.startsWith("https://")).length };
+}
+const codexFiles = (count) => Array.from({ length: count }, (_, index) => ({ name: `codex-${index}.json`, auth_index: `x${index}`, type: "codex", provider: "codex", account_id: `acct-${index}` }));
+const codexUsage = (used) => ({ status_code: 200, header: {}, body: JSON.stringify({ plan_type: "pro", rate_limit: {
+  primary_window: { used_percent: used, reset_at: now.getTime() / 1000 + 3600, limit_window_seconds: 18000 } } }) });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const hang = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+
+test("concurrent status polls share one set of upstream reads", async (t) => {
+  const { calls, status } = await stubbedHub(t, async (path) => {
+    await sleep(100);
+    return path === "/v0/management/auth-files" ? { files: codexFiles(3) } : codexUsage(12);
+  });
+  const results = await Promise.all(Array.from({ length: 5 }, status));
+  assert.equal(calls.length, 4, "one account list and one usage read per account");
+  for (const result of results) assert.deepEqual(result, results[0]);
+  assert.equal(results[0].status, 200);
+  assert.deepEqual(Object.keys(results[0].body.accounts), ["codex-0.json", "codex-1.json", "codex-2.json"]);
+});
+
+test("a status poll after an earlier one completes reads upstream again", async (t) => {
+  let used = 0;
+  const { calls, status } = await stubbedHub(t, async (path) => path === "/v0/management/auth-files" ? { files: codexFiles(1) } : codexUsage(++used));
+  assert.equal((await status()).body.accounts["codex-0.json"].five_hour.used_percent, 1);
+  assert.equal((await status()).body.accounts["codex-0.json"].five_hour.used_percent, 2);
+  assert.equal(calls.length, 4);
+});
+
+test("a failed status read fails every waiting poll and the next poll retries", async (t) => {
+  let fail = true;
+  const { calls, status } = await stubbedHub(t, async (path) => {
+    await sleep(50);
+    if (path === "/v0/management/auth-files") return fail ? { status: 500 } : { files: codexFiles(1) };
+    return codexUsage(12);
+  });
+  const failed = await Promise.all(Array.from({ length: 3 }, status));
+  assert.deepEqual(failed.map((result) => result.status), [502, 502, 502]);
+  assert.equal(calls.length, 1);
+  fail = false;
+  assert.equal((await status()).status, 200);
+  assert.equal(calls.length, 3);
+});
+
+test("hung upstream reads end status polls at the existing read timeout", async (t) => {
+  const hungList = await stubbedHub(t, (path, payload, signal) => hang(signal));
+  const hungReads = await stubbedHub(t, (path, payload, signal) => path === "/v0/management/auth-files" ? { files: codexFiles(300) } : hang(signal));
+  const started = performance.now();
+  const timed = async (poll) => ({ ...await poll(), ms: performance.now() - started });
+  const [lists, read] = await Promise.all([Promise.all(Array.from({ length: 3 }, () => timed(hungList.status))), timed(hungReads.status)]);
+  for (const result of lists) {
+    assert.equal(result.status, 502);
+    assert.ok(result.ms > 7_500 && result.ms < 10_000, `${result.ms} ms`);
+  }
+  assert.equal(hungList.calls.length, 1);
+  assert.equal(read.status, 200);
+  assert.ok(read.ms > 7_500 && read.ms < 10_000, `${read.ms} ms`);
+  assert.equal(Object.keys(read.body.accounts).length, 300);
+  assert.ok(Object.values(read.body.accounts).every((account) => !account.five_hour.known));
+  assert.equal(hungReads.reads(), 300);
+});
