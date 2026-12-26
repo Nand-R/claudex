@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request as httpRequest } from "node:http";
 import { once } from "node:events";
-import { createQuotaHub } from "../src/quota-hub.js";
+import { createQuotaHub, stopQuotaHub } from "../src/quota-hub.js";
 
 const now = new Date("2026-10-06T17:15:00Z");
 const managementKey = "test-management-key";
@@ -239,6 +239,26 @@ test("remote model WebSocket upgrades and subsequent bytes reach the original pr
   socket.write("model-frame");
   assert.equal((await once(socket, "data"))[0].toString(), "model-frame");
   socket.destroy();
+});
+
+test("stopping the hub ends an open WebSocket instead of waiting for it", async (t) => {
+  const backend = createServer();
+  backend.on("upgrade", (_request, socket) => {
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  });
+  const upstreamUrl = await listen(t, backend);
+  const server = createQuotaHub({ upstreamUrl, managementKey });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const request = httpRequest(`http://127.0.0.1:${server.address().port}/v1/responses`, { headers: { Connection: "Upgrade", Upgrade: "websocket" } });
+  request.end();
+  const [, socket] = await once(request, "upgrade");
+  socket.on("error", () => {});
+  const exited = new Promise((resolve) => stopQuotaHub(server, { graceMs: 50, exit: resolve }));
+  const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("hub kept waiting for the WebSocket")), 2_000).unref());
+  assert.equal(await Promise.race([exited, timeout]), 0);
+  // The client sees its connection end, so it can reconnect to the restarted hub.
+  if (!socket.destroyed) await once(socket, "close");
 });
 
 test("an idle account with a throttled usage endpoint obtains fresh quota from one concurrent model probe", async (t) => {

@@ -244,6 +244,10 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     upstream.on("error", () => socket.destroy());
     upstream.end();
   });
+  // Tracked so a stop can cut connections that never end on their own; see stopQuotaHub.
+  const sockets = new Set();
+  server.on("connection", (socket) => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
+  server.openSockets = sockets;
   server.routeByExpiry = routeByExpiry;
   if (expiryRouting) {
     let timer;
@@ -410,6 +414,15 @@ function forward(request, response, upstreamBase, body) {
   else request.pipe(upstream);
 }
 
+// Codex WebSockets and streamed responses stay open indefinitely, and server.close() waits for
+// them, so a plain close left the hub in systemd's 90 s stop timeout until SIGKILL, delaying
+// every proxy restart. In-flight requests get a short grace; then the remaining sockets are cut.
+export function stopQuotaHub(server, { graceMs = 3_000, exit = (code) => process.exit(code) } = {}) {
+  server.close(() => exit(0));
+  server.closeIdleConnections();
+  setTimeout(() => { for (const socket of server.openSockets) socket.destroy(); }, graceMs).unref();
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const configIndex = process.argv.indexOf("--config");
   const configPath = configIndex >= 0 ? process.argv[configIndex + 1] : undefined;
@@ -420,7 +433,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const server = createQuotaHub({ ...config, expiryRouting: config.expiryRouting !== false, log: (line) => console.log(line) });
     server.listen(config.port, config.host);
     server.on("error", () => { console.error("quota hub could not listen"); process.exitCode = 1; });
-    const stop = () => { server.close(() => process.exit(0)); server.closeIdleConnections(); };
+    const stop = () => stopQuotaHub(server);
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
   } catch { console.error("quota hub requires --config PATH with valid loopback configuration"); process.exitCode = 1; }
