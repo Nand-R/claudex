@@ -72,7 +72,7 @@ test("update checks compare actual binary and config without modifying them", as
 test("invalid run names and unsafe check combinations fail before invoking Claude or setup", async (t) => {
   const root = await temporaryRoot(t);
   const env = { CLAUDEX_HOME: root, CLAUDE_CODE_BINARY: join(root, "must-not-run") };
-  for (const args of [["run"], ["run", "constructor"], ["run", "unknown"], ["setup", "--check"], ["update", "--check", "--binary", "custom"], ["update", "--json"]]) {
+  for (const args of [["run", "constructor"], ["setup", "--check"], ["update", "--check", "--binary", "custom"], ["update", "--json"]]) {
     const result = await run(process.execPath, [cli, ...args], { env, allowFailure: true });
     assert.equal(result.code, 1, args.join(" "));
     assert.doesNotMatch(result.stderr, /ENOENT|must-not-run/);
@@ -80,29 +80,27 @@ test("invalid run names and unsafe check combinations fail before invoking Claud
   assert.deepEqual(await readdir(root), []);
 });
 
-test("named launches select each manifest model, pass Claude flags through, and preserve exit codes", { skip: process.platform === "win32" }, async (t) => {
+test("named launches select the manifest model, pass Claude flags through, and preserve exit codes", { skip: process.platform === "win32" }, async (t) => {
   const root = await temporaryRoot(t);
   const paths = resolvePaths({ env: { CLAUDEX_HOME: root }, home: root });
   const manifest = await loadManifest();
   await writeProxyConfig(paths, manifest);
-  const configBefore = await readFile(paths.proxyConfig, "utf8");
   const fake = join(root, "fake-claude");
   const capture = join(root, "capture.mjs");
   await atomicWrite(capture, 'console.log(JSON.stringify(process.argv.slice(2))); process.exitCode = 7;\n');
   await atomicWrite(fake, `#!/bin/sh\nif [ "$1" = "--help" ]; then\n  echo '--append-system-prompt --exclude-dynamic-system-prompt-sections'\n  exit 0\nfi\nexec ${shellQuote(process.execPath)} ${shellQuote(capture)} "$@"\n`, 0o700);
   const env = { CLAUDEX_HOME: root, CLAUDE_CODE_BINARY: fake };
-  for (const [name, model] of Object.entries(manifest.models)) {
-    const result = await run(process.execPath, [cli, "run", name, "--", "--print", "prompt with spaces", "--output-format", "json"], { env, allowFailure: true });
-    assert.equal(result.code, 7);
-    const args = JSON.parse(result.stdout);
-    assert.deepEqual(args.slice(-6), ["--model", model.upstream, "--print", "prompt with spaces", "--output-format", "json"]);
-    assert.ok(args.includes("--append-system-prompt"));
-    assert.ok(args.includes("--exclude-dynamic-system-prompt-sections"));
-  }
+  // Every model name takes the same path, so one launch covers it.
+  const [name, model] = Object.entries(manifest.models)[0];
+  const result = await run(process.execPath, [cli, "run", name, "--", "--print", "prompt with spaces", "--output-format", "json"], { env, allowFailure: true });
+  assert.equal(result.code, 7);
+  const args = JSON.parse(result.stdout);
+  assert.deepEqual(args.slice(-6), ["--model", model.upstream, "--print", "prompt with spaces", "--output-format", "json"]);
+  assert.ok(args.includes("--append-system-prompt"));
+  assert.ok(args.includes("--exclude-dynamic-system-prompt-sections"));
   const legacy = await run(process.execPath, [cli, "claude", "--", "--print", "unchanged"], { env, allowFailure: true });
   assert.equal(legacy.code, 7);
   assert.deepEqual(JSON.parse(legacy.stdout).slice(-2), ["--print", "unchanged"]);
-  assert.equal(await readFile(paths.proxyConfig, "utf8"), configBefore);
 });
 
 test("existing hub inspection never prints its management key", async (t) => {

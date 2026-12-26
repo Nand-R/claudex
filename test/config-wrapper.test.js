@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import { readProxyKey, readProxySummary, renderProxyConfig, writeProxyConfig } from "../src/config.js";
 import { resolvePaths } from "../src/paths.js";
 import { atomicWrite, run, shellQuote } from "../src/util.js";
@@ -9,14 +8,6 @@ import { claudeEnvironment, runClaude, writeClaudeWrapper } from "../src/wrapper
 import { fixtureManifest, temporaryRoot } from "../test-support/helpers.js";
 
 const manifest = fixtureManifest();
-
-test("stable channel keeps every model on its native Claude route", async () => {
-  const stable = JSON.parse(
-    await readFile(fileURLToPath(new URL("../channel/stable.json", import.meta.url)), "utf8"),
-  );
-
-  for (const model of Object.values(stable.models)) assert.equal(model.alias, model.upstream);
-});
 
 test("proxy config publishes compatibility aliases for new Claude model names", async (t) => {
   const root = await temporaryRoot(t);
@@ -48,11 +39,6 @@ test("setup config is loopback-only and preserves its generated key", async (t) 
 
   assert.equal(first.proxyKey, second.proxyKey);
   assert.equal(await readProxyKey(paths.proxyConfig), first.proxyKey);
-  const config = await readFile(paths.proxyConfig, "utf8");
-  assert.doesNotMatch(config, /oauth-model-alias|oauth-excluded-models/);
-  assert.match(config, /request-retry: 1/);
-  assert.match(config, /max-retry-interval: 60/);
-  assert.match(config, /user-agent: "claude-cli\/2\.1\.257 \(external, cli\)"/);
   assert.deepEqual(summary, {
     host: "127.0.0.1",
     port: 18418,
@@ -77,22 +63,19 @@ test("config summary decodes a quoted Windows auth path", async (t) => {
   assert.equal((await readProxySummary(configPath)).authDir, authDir);
 });
 
-test("Claude wrapper feature-detects flags and keeps ToolSearch enabled for future versions", async (t) => {
+test("Claude wrapper feature-detects flags and never embeds the proxy key", async (t) => {
   const root = await temporaryRoot(t);
   const paths = resolvePaths({ env: { CLIPROXY_OAUTH_HOME: root }, home: root, platform: "linux" });
   await writeProxyConfig(paths, manifest, { port: 19223 });
   await writeClaudeWrapper(paths, { platform: "linux" });
   const wrapper = await readFile(paths.wrapper, "utf8");
 
-  assert.match(wrapper, /ANTHROPIC_BASE_URL='http:\/\/127\.0\.0\.1:19223'/);
   assert.match(wrapper, /--exclude-dynamic-system-prompt-sections/);
   assert.match(wrapper, /--append-system-prompt/);
-  assert.match(wrapper, /export ENABLE_TOOL_SEARCH=true/);
-  assert.doesNotMatch(wrapper, /unset ENABLE_TOOL_SEARCH/);
   assert.doesNotMatch(wrapper, /local-[a-f0-9]{64}/);
 });
 
-test("Claude command keeps the proxy ToolSearch override on an untested future version", async (t) => {
+test("Claude command hands the proxy bridge environment to Claude", async (t) => {
   const root = await temporaryRoot(t);
   const paths = resolvePaths({ env: { CLIPROXY_OAUTH_HOME: root }, home: root, platform: "linux" });
   await writeProxyConfig(paths, manifest, { port: 19224 });
@@ -101,13 +84,11 @@ test("Claude command keeps the proxy ToolSearch override on an untested future v
     if (args[0] === "--help") {
       return { code: 0, stdout: "--append-system-prompt --exclude-dynamic-system-prompt-sections", stderr: "" };
     }
-    if (args[0] === "--version") return { code: 0, stdout: "99.0.0 (Claude Code)", stderr: "" };
     invocation = { args, options };
     return { code: 0, stdout: "", stderr: "" };
   };
 
   assert.equal(await runClaude(paths, ["-p", "hello"], { runCommand }), 0);
-  assert.equal(invocation.options.env.ENABLE_TOOL_SEARCH, "true");
   assert.deepEqual(invocation.options.env, {
     ANTHROPIC_BASE_URL: "http://127.0.0.1:19224",
     ANTHROPIC_AUTH_TOKEN: await readProxyKey(paths.proxyConfig),

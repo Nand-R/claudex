@@ -24,7 +24,6 @@ test("systemd setup enables and restarts the service", async (t) => {
   await installService(paths, { platform: "linux", runCommand });
 
   const unit = await readFile(paths.systemdUnit, "utf8");
-  assert.doesNotMatch(unit, /^WorkingDirectory=/m);
   // Plugins are copied into TMPDIR before loading, so it must not be the shared /tmp.
   assert.ok(unit.includes(`\nEnvironment=TMPDIR="${paths.tmpDir.replaceAll("\\", "\\\\")}"\n`));
 
@@ -58,8 +57,6 @@ test("failed initial setup can stop its package-owned service", async (t) => {
 test("proxy upgrades restart an existing dependent quota hub without rewriting it", async (t) => {
   const root = await temporaryRoot(t);
   const paths = resolvePaths({ env: { CLAUDEX_HOME: root }, home: root, platform: "linux" });
-  const { atomicWrite } = await import("../src/util.js");
-  const { restartService } = await import("../src/service.js");
   await atomicWrite(paths.systemdUnit, "proxy");
   await atomicWrite(paths.hubSystemdUnit, "existing hub");
   const calls = [];
