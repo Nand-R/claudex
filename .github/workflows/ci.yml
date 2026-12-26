@@ -23,6 +23,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         node: [20, 24]
+        # Node-version coverage comes from Linux and Windows; macOS runners are the
+        # scarcest GitHub-hosted pool, so one macOS job covers the platform.
+        exclude:
+          - os: macos-latest
+            node: 20
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
