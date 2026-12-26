@@ -16,6 +16,10 @@ const PAUSED_PROVIDERS = ["codex"];
 // A paused credential's note records when to resume it and any earlier note, so the pause
 // survives hub restarts and never touches credentials the user disabled.
 const PAUSE_NOTE = /^paused by claudex until (\S+)(?:; note: ([\s\S]*))?$/;
+// A model probe is a real request, so its headers are reused briefly: a usage endpoint stuck on 429
+// then costs a 60-second poller (T3) at most 12 probes an hour instead of 60, while reported usage
+// stays well inside the 15-minute freshness accepted for observed headers.
+const PROBE_REUSE_MS = 5 * 60_000;
 
 export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "claude-cli/2.1.300 (external, cli)", fetchImpl = fetch, now = () => new Date(),
   expiryRouting = false, routingIntervalMs = 30_000, log = () => {} }) {
@@ -39,11 +43,17 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ authIndex: file.auth_index, method: "GET", url, header: { Authorization: "Bearer $TOKEN$", ...headers } }),
   }).then((response) => response.json());
-  const probes = new Map();
+  const probes = new Map(), probed = new Map();
   const probeUsage = async (file) => {
     if (!file || file.disabled || file.type !== "claude" || file.provider !== "claude") return undefined;
+    // A recent successful probe is reused with its original observed_at and re-checked reset times.
+    // Failed probes are not kept; concurrent callers share one pending probe.
+    const recent = probed.get(file.auth_index);
+    if (recent && now().getTime() - Date.parse(recent.observed_at) < PROBE_REUSE_MS) {
+      const usage = observedClaudeUsage({ ...file, quota: recent }, now());
+      if (usage) return usage;
+    }
     if (probes.has(file.auth_index)) return probes.get(file.auth_index);
-    // Share only a pending request. Completed probe data is never cached in the hub.
     const pending = (async () => {
       const result = await managementFetch("/v8/management/requests/api-call", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -54,7 +64,10 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
       }).then((response) => response.json());
       if (![200, 429].includes(result.status_code)) return undefined;
       const signals = Object.fromEntries(Object.entries(result.header ?? {}).map(([key, value]) => [key, Array.isArray(value) ? value[0] : value]));
-      return observedClaudeUsage({ ...file, quota: { observed_at: now().toISOString(), signals } }, now());
+      const quota = { observed_at: now().toISOString(), signals };
+      const usage = observedClaudeUsage({ ...file, quota }, now());
+      if (usage) probed.set(file.auth_index, quota);
+      return usage;
     })().catch(() => undefined);
     probes.set(file.auth_index, pending);
     try { return await pending; } finally { probes.delete(file.auth_index); }
