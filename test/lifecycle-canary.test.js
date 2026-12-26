@@ -171,7 +171,7 @@ for (const [name, registers, expected] of [["registers", true, "ok"], ["rejects"
     const second = join(root, "fake-proxy-v2.mjs");
     await writeExecutable(second, fakeCanaryServer.replace("const server =", `${announce}const server =`));
 
-    const result = await upgrade(paths, manifest, { binary: second });
+    const result = await upgrade(paths, manifest, { binary: second, tapWaitMs: 200 });
     assert.equal(result.canary.requestLog, expected);
     const config = await readFile(paths.proxyConfig, "utf8");
     assert.match(config, new RegExp(`^plugins:\\n  enabled: ${registers}\\n`, "m"));
