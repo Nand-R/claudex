@@ -176,10 +176,20 @@ metadata.
 - the deriver also fills the context ledger (above), with a `Loads` counter
   on the redactor so a batch never mixes secret sets;
 - speed: gitleaks runs on RE2 (`gore2regex`, its supported alternative
-  engine; same rules, whole text), so a real 2 MB agent request takes ~0.25 s
-  instead of 5.3 s. Finished requests are redacted on workers holding at most
+  engine; same rules), so a real 2 MB agent request takes ~0.25 s instead of
+  5.3 s. Finished requests are redacted on workers holding at most
   256 MiB of rows, so the socket reader does not stall; shutdown stops
-  reading, drains the workers, then flushes.
+  reading, drains the workers, then flushes;
+- gitleaks findings are cached per piece (`redact/scan.go`): each
+  single-line top-level JSON array element of 64+ bytes (a message, system
+  block or tool) is scanned once, and its findings are kept in a 16 MiB LRU
+  keyed by its SHA-256 and the gitleaks config (no text is kept). A later
+  turn scans only new pieces plus the text around them, so the next turn of
+  a 2 MB conversation takes ~0.08 s instead of ~0.7 s. Rules whose regex
+  could match across a piece edge, `gitleaks:allow`, line allowlists and
+  gitleaks' generic de-duplication still run against the whole text, so
+  the findings match a whole-text scan exactly (parity tests). Text that
+  has no pieces, or a config the proof cannot cover, is scanned whole.
 
 ## What is not covered
 
@@ -187,6 +197,11 @@ metadata.
   directories that match no gitleaks rule, secrets inside images, a
   pattern-matched secret that only appears base64-encoded, and JSON that spells
   a secret with `\uXXXX` escapes.
+- gitleaks' line checks see a compact JSON body as one line, so a
+  `gitleaks:allow` anywhere in a request body hides every pattern-matched
+  secret in it, and a JS `import {…} from '…'` or `--mount=type=secret,`
+  hides every `generic-api-key` match. Secrets from the config and auth
+  directories are still redacted.
 - A request whose capture is dropped (over a size cap, or while the collector
   is down) keeps no messages for that turn; requests that are entirely lost
   leave no row at all, only the drop counts in the collector log.
