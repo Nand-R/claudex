@@ -11,7 +11,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { spawn } from "node:child_process";
@@ -99,7 +99,13 @@ export function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+// The test suite sets this so a missed isolation fails loudly instead of driving the live services.
+const SERVICE_MANAGERS = new Set(["systemctl", "launchctl"]);
+
 export function run(command, args = [], options = {}) {
+  if (process.env.CLAUDEX_FORBID_SERVICE_MANAGER && SERVICE_MANAGERS.has(basename(String(command)))) {
+    return Promise.reject(new Error(`refusing to run ${command} ${args.join(" ")}: CLAUDEX_FORBID_SERVICE_MANAGER is set`));
+  }
   const {
     cwd,
     env,

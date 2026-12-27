@@ -23,7 +23,7 @@ export async function setup(paths, manifest, options = {}) {
     if (!options.noService) {
       try {
         service = await installService(paths, options);
-        await waitForLiveProxy(paths);
+        if (service.installed) await waitForLiveProxy(paths);
       } catch (error) {
         if (oldState.activeRelease) {
           await activateRelease(paths, oldState.activeRelease).catch(() => {});
@@ -55,7 +55,7 @@ export async function upgrade(paths, manifest, options = {}) {
       try {
         const { requestLog } = await writeProxyConfig(paths, manifest, { port });
         const configChanged = (await readFile(paths.proxyConfig, "utf8")) !== oldConfig;
-        if (configChanged && (await restartService(paths, options))) await waitForLiveProxy(paths);
+        if (configChanged && (await restartService(paths, options)).restarted) await waitForLiveProxy(paths);
         await writeClaudeWrapper(paths);
         return { changed: false, configChanged, release, canary: null, requestLog };
       } catch (error) {
@@ -72,7 +72,7 @@ export async function upgrade(paths, manifest, options = {}) {
       const tap = canary.requestLog ? { tapPaused: canary.requestLog !== "ok" } : {};
       await writeProxyConfig(paths, manifest, { port, ...tap });
       await saveState(paths, nextState);
-      if (await restartService(paths, options)) await waitForLiveProxy(paths);
+      if ((await restartService(paths, options)).restarted) await waitForLiveProxy(paths);
       await writeClaudeWrapper(paths);
     } catch (error) {
       await activateRelease(paths, oldState.activeRelease).catch(() => {});
@@ -113,7 +113,7 @@ export async function rollback(paths, options = {}) {
       updatedAt: new Date().toISOString(),
     };
     await saveState(paths, nextState);
-    if (await restartService(paths, options)) await waitForLiveProxy(paths);
+    if ((await restartService(paths, options)).restarted) await waitForLiveProxy(paths);
     return nextState.activeRelease;
   });
 }
