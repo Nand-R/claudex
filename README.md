@@ -51,6 +51,8 @@ claudex status [--json]
 
 Set `CLAUDEX_HOME` to redirect every package-owned file into an isolated
 directory. `CLIPROXY_OAUTH_HOME` remains available as a compatibility alias.
+An isolated directory never manages a user service: setup, updates and
+`hub --install` leave systemd and launchd alone, so run its proxy in the foreground.
 Existing installations continue using their current paths and service IDs, so
 renaming Claudex does not invalidate local OAuth credentials.
 
