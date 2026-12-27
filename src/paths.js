@@ -61,6 +61,7 @@ export function resolvePaths({ env = process.env, platform = process.platform, h
     executable,
     wrapper: join(binDir, platform === "win32" ? "claude-cliproxy.cmd" : "claude-cliproxy"),
     stateFile: join(stateDir, "state.json"),
+    claudeFlagsCache: join(stateDir, "claude-flags"),
     lockFile: join(stateDir, "operation.lock"),
     backupsDir: join(stateDir, "backups"),
     serviceName: `${namespace}.service`,
