@@ -28,13 +28,27 @@ jobs:
         with:
           script: |
             const title = `Compatibility promotion required: ${process.env.SUMMARY}`;
-            const existing = await github.rest.issues.listForRepo({
+            const { data } = await github.rest.issues.listForRepo({
               owner: context.repo.owner,
               repo: context.repo.repo,
               state: "open",
               labels: "compatibility",
+              per_page: 100,
             });
-            if (existing.data.some(issue => issue.title === title)) return;
+            // One tracking issue: retitle the newest open one, create only when none is open.
+            const newest = data
+              .filter(issue => !issue.pull_request)
+              .sort((a, b) => b.number - a.number)[0];
+            if (newest) {
+              if (newest.title === title) return;
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: newest.number,
+                title,
+              });
+              return;
+            }
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
