@@ -48,6 +48,9 @@ services:
     # overrun is OOM-killed and restarted instead of thrashing the host disk.
     mem_limit: 8g
     memswap_limit: 8g
+    # The host runs agents too. Without a cap ClickHouse sizes its query and
+    # merge threads for every core, and a stuck collector took ~10 cores in Dec 2026.
+    cpus: 2
     logging: *logging
 
   # Receives claudex-tap's events on a unix socket, redacts them and writes the
@@ -72,6 +75,7 @@ services:
       - ${HOME}/.local/state/claudex/auth:/redact/auth:ro
     mem_limit: 2g
     memswap_limit: 2g
+    cpus: 2
 
   deriver:
     <<: *sink
@@ -91,6 +95,7 @@ services:
       - ${HOME}/.local/state/claudex/auth:/redact/auth:ro
     mem_limit: 1g
     memswap_limit: 1g
+    cpus: 1
 
 secrets:
   clickhouse_writer:

@@ -19,7 +19,10 @@ if (process.env.GITHUB_OUTPUT !== undefined) {
 }
 
 async function json(url) {
-  const response = await fetch(url, { headers: { "user-agent": "claudex-upstream-watch" } });
+  const github = new URL(url).hostname === "api.github.com" && process.env.GH_TOKEN;
+  const response = await fetch(url, {
+    headers: { "user-agent": "claudex-upstream-watch", ...(github ? { Authorization: `Bearer ${process.env.GH_TOKEN}` } : {}) },
+  });
   if (!response.ok) throw new Error(`${url} returned HTTP ${response.status}`);
   return response.json();
 }
