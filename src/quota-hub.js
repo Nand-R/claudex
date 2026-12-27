@@ -192,6 +192,27 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     return changes;
   })().finally(() => { routing = undefined; });
 
+  const accountStatus = async (file) => {
+    if (file.type === "claude") {
+      try {
+        const result = await claudeUsage(file);
+        if (result.status_code === 200) return [file.name, schedulerAccount("claude", JSON.parse(result.body), now().toISOString())];
+        if (result.status_code === 429) {
+          const usage = observedClaudeUsage(file, now()) ?? await probeUsage(file);
+          if (usage) return [file.name, schedulerAccount("claude", usage, usage.observed_at)];
+        }
+      } catch { /* An idle account can have neither observations nor a working usage endpoint. */ }
+      return [file.name, unknownAccount("claude")];
+    }
+    return [file.name, await codexAccount(file) ?? unknownAccount("codex")];
+  };
+  // Polls that arrive while a status read is pending share it. Completed results are never reused.
+  let pendingStatus;
+  const quotaStatus = () => pendingStatus ??= (async () => {
+    const files = (await readFiles()).filter((file) => !file.disabled && ["claude", "codex"].includes(file.type));
+    return Object.fromEntries(await Promise.all(files.map(accountStatus)));
+  })().finally(() => { pendingStatus = undefined; });
+
   const server = createServer(async (request, response) => {
     try {
       if (!request.url.startsWith("/") || request.url.startsWith("//") || request.url.includes("\\")) return json(response, 400, { error: "invalid_path" });
@@ -200,25 +221,7 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
       if (/^\/v(?:0|8)\/management(?:\/|$)/.test(path) && !authenticated(request.headers, managementKey)) {
         return json(response, 401, { error: "unauthorized" });
       }
-      if (request.method === "GET" && path === STATUS_PATH) {
-        const files = await readFiles();
-        const entries = await Promise.all(files.filter((file) => !file.disabled && ["claude", "codex"].includes(file.type))
-          .map(async (file) => {
-            if (file.type === "claude") {
-              try {
-                const result = await claudeUsage(file);
-                if (result.status_code === 200) return [file.name, schedulerAccount("claude", JSON.parse(result.body), now().toISOString())];
-                if (result.status_code === 429) {
-                  const usage = observedClaudeUsage(file, now()) ?? await probeUsage(file);
-                  if (usage) return [file.name, schedulerAccount("claude", usage, usage.observed_at)];
-                }
-              } catch { /* An idle account can have neither observations nor a working usage endpoint. */ }
-              return [file.name, unknownAccount("claude")];
-            }
-            return [file.name, await codexAccount(file) ?? unknownAccount("codex")];
-          }));
-        return json(response, 200, { accounts: Object.fromEntries(entries) });
-      }
+      if (request.method === "GET" && path === STATUS_PATH) return json(response, 200, { accounts: await quotaStatus() });
       if (request.method === "POST" && API_CALL_PATHS.has(path)) {
         const body = await readBody(request);
         let payload;
