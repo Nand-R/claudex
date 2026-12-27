@@ -29,7 +29,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], probeResponse, usageResponse) {
+async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], probeResponse, usageResponse, clock = () => now) {
   const calls = [];
   const backend = createServer(async (request, response) => {
     const chunks = [];
@@ -56,7 +56,7 @@ async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], pr
     } else response.end(body || '{"original":true}');
   });
   const upstreamUrl = await listen(t, backend);
-  const server = createQuotaHub({ upstreamUrl, managementKey, now: () => now });
+  const server = createQuotaHub({ upstreamUrl, managementKey, now: clock });
   const hub = await listen(t, server);
   const apiCall = (payload, key = managementKey, path = "/v8/management/requests/api-call") => fetch(hub + path, {
     method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
@@ -334,6 +334,65 @@ test("idle accounts without a known reset are probed once while the usage endpoi
   assert.equal(probes(), 1);
   await server.routeByExpiry();
   assert.equal(probes(), 1, "a known reset is reused instead of probing again");
+});
+
+const usageReads = (calls) => calls.filter((call) => call.path.endsWith("api-call") && call.body.includes("/api/oauth/usage")).length;
+const modelProbes = (calls) => calls.filter((call) => call.body.includes("https://api.anthropic.com/v1/messages")).length;
+// Runs routing passes 30 s apart, as the hub does, keeping the active account's headers fresh.
+const routingPasses = async (server, files, clock, count) => {
+  const results = [];
+  for (let pass = 0; pass < count; pass++) {
+    files.find((file) => file.auth_index === "active").quota.observed_at = new Date(clock.at - 60_000).toISOString();
+    results.push(await server.routeByExpiry());
+    clock.at += 30_000;
+  }
+  return results;
+};
+const claudeUsageBody = (weeklyResetHours, clock) => JSON.stringify({ five_hour: { utilization: 0, resets_at: null },
+  seven_day: { utilization: 10, resets_at: new Date(clock.at + weeklyResetHours * 3600_000).toISOString() } });
+
+test("a throttled usage read is retried after a backoff instead of re-read and re-probed on every routing pass", async (t) => {
+  const clock = { at: now.getTime() };
+  const usage = { status_code: 429, header: {}, body: '{"error":"rate limited"}' };
+  const files = [observed("idle", 0, { quota: undefined }), weekly("active", 24)];
+  const { server, calls } = await fixture(t, files, undefined, usage, () => new Date(clock.at));
+  const passes = await routingPasses(server, files, clock, 20);
+  assert.ok(passes.every((changes) => changes.length === 0), "an unreadable account still defers routing");
+  // Ten minutes of passes: one read and one probe at the start and one more when the backoff ends.
+  assert.equal(usageReads(calls), 2);
+  assert.equal(modelProbes(calls), 2);
+  Object.assign(usage, { status_code: 200, body: claudeUsageBody(48, clock) });
+  await routingPasses(server, files, clock, 1);
+  assert.equal(usageReads(calls), 3, "the account is read again once the backoff passes");
+  assert.deepEqual(priorityPatches(calls), [{ name: "claude-active.json", priority: 2 }, { name: "claude-idle.json", priority: 1 }]);
+});
+
+test("an outdated window is kept without re-reading the throttled usage endpoint on every routing pass", async (t) => {
+  const clock = { at: now.getTime() };
+  const usage = { status_code: 200, header: {}, body: claudeUsageBody(48, clock) };
+  const files = [observed("idle", 0, { quota: undefined }), weekly("active", 24)];
+  const { server, calls } = await fixture(t, files, undefined, usage, () => new Date(clock.at));
+  const [routed] = await routingPasses(server, files, clock, 1);
+  Object.assign(usage, { status_code: 429, body: '{"error":"rate limited"}' });
+  clock.at = now.getTime() + 31 * 60_000;
+  const passes = await routingPasses(server, files, clock, 20);
+  for (const changes of passes) assert.deepEqual(changes, routed, "routing keeps using the last known window");
+  assert.equal(usageReads(calls), 1 + 2);
+  assert.equal(modelProbes(calls), 0);
+});
+
+test("a rejected credential is not re-read on every routing pass and fresh headers still win", async (t) => {
+  const clock = { at: now.getTime() };
+  const files = [observed("revoked", 0, { quota: undefined }), weekly("active", 24)];
+  const { server, calls } = await fixture(t, files, undefined, { status_code: 401, header: {}, body: '{"error":"invalid token"}' }, () => new Date(clock.at));
+  const passes = await routingPasses(server, files, clock, 20);
+  const ranked = [{ provider: "claude", auth_index: "active", priority: 2 }, { provider: "claude", auth_index: "revoked", priority: 1 }];
+  for (const changes of passes) assert.deepEqual(changes, ranked);
+  assert.equal(usageReads(calls), 2);
+  assert.equal(modelProbes(calls), 0);
+  files[0].quota = { ...weekly("revoked", 12).quota, observed_at: new Date(clock.at - 60_000).toISOString() };
+  assert.deepEqual((await routingPasses(server, files, clock, 1))[0], [{ provider: "claude", auth_index: "revoked", priority: 2 }, { provider: "claude", auth_index: "active", priority: 1 }]);
+  assert.equal(usageReads(calls), 2, "observed headers need no provider read");
 });
 
 test("expiry routing changes nothing without any known weekly reset", async (t) => {
