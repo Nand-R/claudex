@@ -140,6 +140,9 @@ drops the rest:
   2 × 50 MB, and each container's Docker log 3 × 10 MB.
 - The collector and deriver have Go memory limits under their container
   limits, so a burst slows them down instead of getting them killed.
+- CPU is capped per container (ClickHouse 2, collector 2, deriver 1), and
+  ClickHouse's caches and background metrics are sized for a shared host
+  (`config.xml`), so the stack cannot take the cores agents need.
 
 Never run the deriver's `--rebuild` once raw bodies have expired: it would
 re-derive those requests from empty bodies and lose their messages. If the
@@ -155,9 +158,12 @@ metadata.
 - every string field of a usage or request row is redacted (`source` can fall
   back to the client API key, `session_id` can carry a client header);
 - the known-secret set only grows, so a credential file read mid-rewrite or a
-  rotated OAuth token is never forgotten; files are re-checked every 5 s;
+  rotated OAuth token is never forgotten; files are re-checked every 5 s, and
+  only files whose identity, mtime or size changed (or that were modified
+  within 2 s of their last read, or failed to read) are read again;
   binary files (any NUL byte), such as the proxy's `kv.db` in the auth
   directory, are skipped, since their fragments would grow the set without end;
+  a NUL in the first 8 KiB skips the file without reading the rest;
 - captures are capped (64 MiB per request, 512 MiB in flight), the ClickHouse
   client ignores redirects and proxy variables, and ClickHouse error text, which
   can quote rejected rows, is not logged;

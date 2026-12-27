@@ -9,6 +9,9 @@ const MAX_OBSERVATION_AGE_MS = 15 * 60_000;
 const MAX_BODY_BYTES = 1024 * 1024;
 const ROUTED_PROVIDERS = ["claude", "codex"];
 const MAX_CACHED_WINDOW_AGE_MS = 30 * 60_000;
+// Routing passes run every 30 s. After a failed or rejected read, an account is not read or probed
+// again for this long: 12 reads an hour instead of 120, while routing still recovers within minutes.
+const FAILED_READ_BACKOFF_MS = 5 * 60_000;
 const REJECTED_STATUSES = new Set([401, 403]);
 const NOT_STARTED = Object.freeze({ used_percent: 0, known: true, hard_limited: false });
 // Claude refuses with 429 once a plan limit is used up, so failover already protects it.
@@ -16,6 +19,10 @@ const PAUSED_PROVIDERS = ["codex"];
 // A paused credential's note records when to resume it and any earlier note, so the pause
 // survives hub restarts and never touches credentials the user disabled.
 const PAUSE_NOTE = /^paused by claudex until (\S+)(?:; note: ([\s\S]*))?$/;
+// A model probe is a real request, so its headers are reused briefly: a usage endpoint stuck on 429
+// then costs a 60-second poller (T3) at most 12 probes an hour instead of 60, while reported usage
+// stays well inside the 15-minute freshness accepted for observed headers.
+const PROBE_REUSE_MS = 5 * 60_000;
 
 export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "claude-cli/2.1.300 (external, cli)", fetchImpl = fetch, now = () => new Date(),
   expiryRouting = false, routingIntervalMs = 30_000, log = () => {} }) {
@@ -39,11 +46,17 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ authIndex: file.auth_index, method: "GET", url, header: { Authorization: "Bearer $TOKEN$", ...headers } }),
   }).then((response) => response.json());
-  const probes = new Map();
+  const probes = new Map(), probed = new Map();
   const probeUsage = async (file) => {
     if (!file || file.disabled || file.type !== "claude" || file.provider !== "claude") return undefined;
+    // A recent successful probe is reused with its original observed_at and re-checked reset times.
+    // Failed probes are not kept; concurrent callers share one pending probe.
+    const recent = probed.get(file.auth_index);
+    if (recent && now().getTime() - Date.parse(recent.observed_at) < PROBE_REUSE_MS) {
+      const usage = observedClaudeUsage({ ...file, quota: recent }, now());
+      if (usage) return usage;
+    }
     if (probes.has(file.auth_index)) return probes.get(file.auth_index);
-    // Share only a pending request. Completed probe data is never cached in the hub.
     const pending = (async () => {
       const result = await managementFetch("/v8/management/requests/api-call", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -54,7 +67,10 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
       }).then((response) => response.json());
       if (![200, 429].includes(result.status_code)) return undefined;
       const signals = Object.fromEntries(Object.entries(result.header ?? {}).map(([key, value]) => [key, Array.isArray(value) ? value[0] : value]));
-      return observedClaudeUsage({ ...file, quota: { observed_at: now().toISOString(), signals } }, now());
+      const quota = { observed_at: now().toISOString(), signals };
+      const usage = observedClaudeUsage({ ...file, quota }, now());
+      if (usage) probed.set(file.auth_index, quota);
+      return usage;
     })().catch(() => undefined);
     probes.set(file.auth_index, pending);
     try { return await pending; } finally { probes.delete(file.auth_index); }
@@ -82,12 +98,16 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
   // Returns the weekly window (without reset_at when not started), null when the credential is
   // rejected, or undefined when the read failed and may succeed on a later pass.
   const weeklyWindows = new Map();
+  // Failed reads are kept apart from windows, so a failure can never be mistaken for one.
+  const failedReads = new Map();
   const weeklyWindow = async (file) => {
     const cached = weeklyWindows.get(file.name);
     const usable = cached && (!cached.window.reset_at || Date.parse(cached.window.reset_at) > now().getTime());
     const seen = file.type === "claude" ? schedulerAccount("claude", observedClaudeUsage(file, now()) ?? {}, "") : observedCodexUsage(file, now());
     const observed = routingWindow(seen?.seven_day ?? seen?.weekly, seen?.five_hour, now());
     if (!observed && usable && now().getTime() - cached.at < MAX_CACHED_WINDOW_AGE_MS) return cached.window;
+    const failed = failedReads.get(file.name);
+    if (!observed && failed && now().getTime() - failed.at < FAILED_READ_BACKOFF_MS) return failed.rejected ? null : usable ? cached.window : undefined;
     let window = observed;
     if (!window && file.type === "claude") {
       try {
@@ -110,7 +130,10 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
       const account = await codexAccount(file);
       window = account && routingWindow(account.weekly ?? NOT_STARTED, account.five_hour, now());
     }
-    if (window) weeklyWindows.set(file.name, { window, at: now().getTime() });
+    if (window) {
+      weeklyWindows.set(file.name, { window, at: now().getTime() });
+      failedReads.delete(file.name);
+    } else failedReads.set(file.name, { rejected: window === null, at: now().getTime() });
     return window === undefined && usable ? cached.window : window;
   };
   // Built-in priority routing sends new work to the highest priority, failing over on cooldowns.
@@ -247,6 +270,10 @@ export function createQuotaHub({ upstreamUrl, managementKey, claudeUserAgent = "
     upstream.on("error", () => socket.destroy());
     upstream.end();
   });
+  // Tracked so a stop can cut connections that never end on their own; see stopQuotaHub.
+  const sockets = new Set();
+  server.on("connection", (socket) => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
+  server.openSockets = sockets;
   server.routeByExpiry = routeByExpiry;
   if (expiryRouting) {
     let timer;
@@ -413,6 +440,15 @@ function forward(request, response, upstreamBase, body) {
   else request.pipe(upstream);
 }
 
+// Codex WebSockets and streamed responses stay open indefinitely, and server.close() waits for
+// them, so a plain close left the hub in systemd's 90 s stop timeout until SIGKILL, delaying
+// every proxy restart. In-flight requests get a short grace; then the remaining sockets are cut.
+export function stopQuotaHub(server, { graceMs = 3_000, exit = (code) => process.exit(code) } = {}) {
+  server.close(() => exit(0));
+  server.closeIdleConnections();
+  setTimeout(() => { for (const socket of server.openSockets) socket.destroy(); }, graceMs).unref();
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const configIndex = process.argv.indexOf("--config");
   const configPath = configIndex >= 0 ? process.argv[configIndex + 1] : undefined;
@@ -423,7 +459,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const server = createQuotaHub({ ...config, expiryRouting: config.expiryRouting !== false, log: (line) => console.log(line) });
     server.listen(config.port, config.host);
     server.on("error", () => { console.error("quota hub could not listen"); process.exitCode = 1; });
-    const stop = () => { server.close(() => process.exit(0)); server.closeIdleConnections(); };
+    const stop = () => stopQuotaHub(server);
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
   } catch { console.error("quota hub requires --config PATH with valid loopback configuration"); process.exitCode = 1; }

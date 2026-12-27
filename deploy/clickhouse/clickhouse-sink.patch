@@ -1333,6 +1333,26 @@ index 1309786..b46832d 100644
  }
  
  func schemaFor(stmts []string, db string) []string {
+diff --git a/plugins/clickhouse-sink/go.mod b/plugins/clickhouse-sink/go.mod
+index f0a9c7a..b4feb11 100644
+--- a/plugins/clickhouse-sink/go.mod
++++ b/plugins/clickhouse-sink/go.mod
+@@ -4,6 +4,7 @@ go 1.26
+ 
+ require (
+ 	github.com/rs/zerolog v1.35.1
++	github.com/tidwall/gjson v1.18.0
+ 	github.com/zricethezav/gitleaks/v8 v8.30.1
+ 	gopkg.in/yaml.v3 v3.0.1
+ )
+@@ -63,7 +64,6 @@ require (
+ 	github.com/subosito/gotenv v1.6.0 // indirect
+ 	github.com/tetratelabs/wazero v1.9.0 // indirect
+ 	github.com/therootcompany/xz v1.0.1 // indirect
+-	github.com/tidwall/gjson v1.18.0 // indirect
+ 	github.com/tidwall/match v1.1.1 // indirect
+ 	github.com/tidwall/pretty v1.2.0 // indirect
+ 	github.com/ulikunitz/xz v0.5.12 // indirect
 diff --git a/plugins/clickhouse-sink/main.go b/plugins/clickhouse-sink/main.go
 index 38541b0..16c17f7 100644
 --- a/plugins/clickhouse-sink/main.go
@@ -1499,10 +1519,18 @@ index 30d3cd5..425d696 100644
  	out := make([]string, 0, len(h))
  	for _, v := range h {
 diff --git a/plugins/clickhouse-sink/redact/redact.go b/plugins/clickhouse-sink/redact/redact.go
-index dfcf395..f375a49 100644
+index dfcf395..c3841c7 100644
 --- a/plugins/clickhouse-sink/redact/redact.go
 +++ b/plugins/clickhouse-sink/redact/redact.go
-@@ -31,7 +31,9 @@ const (
+@@ -12,6 +12,7 @@ import (
+ 	"encoding/base64"
+ 	"encoding/hex"
+ 	"encoding/json"
++	"io"
+ 	"os"
+ 	"path/filepath"
+ 	"regexp"
+@@ -31,7 +32,16 @@ const (
  	minSecretLen = 12
  	// reloadInterval bounds how often secret files are checked for changes.
  	// CPA rotates OAuth access tokens, so the known set must follow them.
@@ -1510,11 +1538,22 @@ index dfcf395..f375a49 100644
 +	reloadInterval = 5 * time.Second
 +	// maxKnown bounds the remembered secrets (each value is held in four forms).
 +	maxKnown = 100_000
++	// sniffSize is how much of a line-per-secret file is read to spot a binary
++	// file, so the proxy's ~16 MB kv.db costs 8 KiB per rewrite, not 16 MB.
++	sniffSize = 8 << 10
++	// racyWindow covers coarse file timestamps: a file modified this recently
++	// before it was read could change again without a new mtime, so it is read
++	// again on the next check instead of trusting its cached secrets.
++	racyWindow = 2 * time.Second
  	// RuleKnown names matches of configured secret values.
  	RuleKnown = "known"
  )
-@@ -63,6 +65,9 @@ type Redactor struct {
- 	mtimes    map[string]time.Time
+@@ -60,9 +70,12 @@ type Redactor struct {
+ 	reloadMu  sync.Mutex
+ 	mu        sync.Mutex
+ 	files     []string
+-	mtimes    map[string]time.Time
++	cache     map[string]cachedFile // path -> last successful read
  	lastCheck time.Time
  	known     map[string]string // encoded form -> replacement
 +	failed    []string          // sources the last load could not read
@@ -1523,60 +1562,127 @@ index dfcf395..f375a49 100644
  	disabled  map[string]bool
  
  	detector *detect.Detector
-@@ -90,6 +95,7 @@ func (r *Redactor) Configure(files, disabledRules []string) {
+@@ -76,7 +89,23 @@ func New() (*Redactor, error) {
+ 	if errDetector != nil {
+ 		return nil, errDetector
+ 	}
+-	return &Redactor{detector: d, known: map[string]string{}, mtimes: map[string]time.Time{}}, nil
++	return &Redactor{detector: d, known: map[string]string{}, cache: map[string]cachedFile{}}, nil
++}
++
++// cachedFile is the result of one successful read of a secret file, reused
++// while the file keeps the same identity, mtime and size.
++type cachedFile struct {
++	info    os.FileInfo
++	secrets []string
++	// settled is false when the file was modified within racyWindow of being
++	// read; such an entry is never reused.
++	settled bool
++}
++
++// reusable reports whether c still describes the file now described by info.
++func (c cachedFile) reusable(info os.FileInfo) bool {
++	return c.settled && c.info != nil && os.SameFile(c.info, info) &&
++		c.info.ModTime().Equal(info.ModTime()) && c.info.Size() == info.Size()
+ }
+ 
+ // Configure sets the secret sources and loads them before returning, so the
+@@ -89,7 +118,8 @@ func (r *Redactor) Configure(files, disabledRules []string) {
+ 		r.disabled[rule] = true
  	}
  	r.lastCheck = time.Time{}
- 	r.mtimes = map[string]time.Time{}
+-	r.mtimes = map[string]time.Time{}
++	r.cache = map[string]cachedFile{}
 +	r.loaded = false
  	r.mu.Unlock()
  	r.reloadIfStale(time.Now())
  }
-@@ -204,9 +210,13 @@ func (r *Redactor) reloadIfStale(now time.Time) {
- 	old := r.mtimes
+@@ -191,7 +221,8 @@ func Marker(rule, secret string) string {
+ 	return "[REDACTED:" + rule + ":" + hex.EncodeToString(sum[:4]) + "]"
+ }
+ 
+-// reloadIfStale re-reads the secret files when any of them changed.
++// reloadIfStale re-reads the secret files that changed since they were last
++// read; unchanged files contribute their cached secrets.
+ func (r *Redactor) reloadIfStale(now time.Time) {
+ 	r.reloadMu.Lock()
+ 	defer r.reloadMu.Unlock()
+@@ -201,19 +232,23 @@ func (r *Redactor) reloadIfStale(now time.Time) {
+ 		return
+ 	}
+ 	files := r.files
+-	old := r.mtimes
++	old := r.cache
++	// The first load, and any load with failed sources before or now, always
++	// rebuilds the set, so Failed() can never report an unread source as fine.
++	changed := !r.loaded || len(r.failed) > 0
  	r.mu.Unlock()
  
 -	paths := expandFiles(files)
-+	paths, failed := expandFiles(files)
- 	mtimes := make(map[string]time.Time, len(paths))
+-	mtimes := make(map[string]time.Time, len(paths))
 -	changed := len(paths) != len(old)
-+	// The first load, and any load with failed sources before or now, always
-+	// runs in full, so Failed() can never report an unread source as fine.
-+	r.mu.Lock()
-+	changed := !r.loaded || len(failed) > 0 || len(r.failed) > 0 || len(paths) != len(old)
-+	r.mu.Unlock()
++	paths, failed := expandFiles(files)
++	changed = changed || len(failed) > 0 || len(paths) != len(old)
++	infos := make(map[string]os.FileInfo, len(paths))
  	for _, p := range paths {
  		info, errStat := os.Stat(p)
  		if errStat != nil {
-@@ -223,25 +233,71 @@ func (r *Redactor) reloadIfStale(now time.Time) {
++			changed = true // read below, which fails and marks it failed
+ 			continue
+ 		}
+-		mtimes[p] = info.ModTime()
+-		if !old[p].Equal(info.ModTime()) {
++		infos[p] = info
++		if entry, ok := old[p]; !ok || !entry.reusable(info) {
+ 			changed = true
+ 		}
+ 	}
+@@ -223,25 +258,96 @@ func (r *Redactor) reloadIfStale(now time.Time) {
  		r.mu.Unlock()
  		return
  	}
 -	known := make(map[string]string)
++	// Every current file's secrets, in path order; only changed files are read.
++	cache := make(map[string]cachedFile, len(paths))
++	fresh := make(map[string]string)
+ 	for _, p := range paths {
+-		for _, secret := range readSecrets(p) {
+-			addKnown(known, secret)
++		entry, ok := old[p]
++		if info := infos[p]; !ok || info == nil || !entry.reusable(info) {
++			secrets, okRead := readSecrets(p)
++			if !okRead {
++				// Retried on the next check; meanwhile the set is incomplete.
++				failed = append(failed, p)
++				continue
++			}
++			entry = cachedFile{info: info, secrets: secrets}
++			if info != nil {
++				entry.settled = time.Since(info.ModTime()) > racyWindow
++			}
++		}
++		cache[p] = entry
++		for _, secret := range entry.secrets {
++			addKnown(fresh, secret)
+ 		}
+ 	}
 +	// Start from everything seen before: a file read mid-rewrite or a rotated
-+	// OAuth token must never shrink the set. Only an implausibly large set is reset.
-+	r.mu.Lock()
-+	known := make(map[string]string, len(r.known))
++	// OAuth token must never shrink the set. Only an implausibly large set is
++	// reset. The set is copied only when this load adds to it.
+ 	r.mu.Lock()
++	known := r.known
 +	reset := len(r.known) >= maxKnown
-+	if !reset {
-+		for k, v := range r.known {
++	if reset || !containsAll(r.known, fresh) {
++		known = make(map[string]string, len(r.known)+len(fresh))
++		if !reset {
++			for k, v := range r.known {
++				known[k] = v
++			}
++		}
++		for k, v := range fresh {
 +			known[k] = v
 +		}
 +	}
-+	r.mu.Unlock()
- 	for _, p := range paths {
--		for _, secret := range readSecrets(p) {
-+		secrets, ok := readSecrets(p)
-+		if !ok {
-+			// Retried on the next check; meanwhile the set is incomplete.
-+			delete(mtimes, p)
-+			failed = append(failed, p)
-+			continue
-+		}
-+		for _, secret := range secrets {
- 			addKnown(known, secret)
- 		}
- 	}
- 	r.mu.Lock()
 +	// Only a different secret set counts as a new load: the auth directory
 +	// holds a live database that changes all the time without new secrets.
 +	// The set only grows, so the same size means the same set, except after
@@ -1586,9 +1692,10 @@ index dfcf395..f375a49 100644
 +		r.loads++
 +	}
  	r.known = known
+-	r.mtimes = mtimes
 +	r.failed = failed
 +	r.loaded = true
- 	r.mtimes = mtimes
++	r.cache = cache
  	r.lastCheck = now
  	r.mu.Unlock()
  }
@@ -1596,6 +1703,16 @@ index dfcf395..f375a49 100644
 -// expandFiles turns directories into the files inside them (one level).
 -func expandFiles(files []string) []string {
 -	var out []string
++// containsAll reports whether every pair in sub is already in m.
++func containsAll(m, sub map[string]string) bool {
++	for k, v := range sub {
++		if got, ok := m[k]; !ok || got != v {
++			return false
++		}
++	}
++	return true
++}
++
 +// Loads counts loads that changed the secret set. A caller that redacts a batch
 +// with several replacers compares it before and after: unchanged (and
 +// Failed empty) means every replacer saw the same complete set.
@@ -1624,7 +1741,7 @@ index dfcf395..f375a49 100644
  			continue
  		}
  		if !info.IsDir() {
-@@ -250,6 +306,7 @@ func expandFiles(files []string) []string {
+@@ -250,6 +356,7 @@ func expandFiles(files []string) []string {
  		}
  		entries, errRead := os.ReadDir(f)
  		if errRead != nil {
@@ -1632,7 +1749,7 @@ index dfcf395..f375a49 100644
  			continue
  		}
  		for _, e := range entries {
-@@ -259,7 +316,7 @@ func expandFiles(files []string) []string {
+@@ -259,7 +366,7 @@ func expandFiles(files []string) []string {
  		}
  	}
  	sort.Strings(out)
@@ -1641,21 +1758,33 @@ index dfcf395..f375a49 100644
  }
  
  // addKnown registers a secret in the forms it can appear in a body: raw,
-@@ -282,25 +339,26 @@ func addKnown(known map[string]string, secret string) {
+@@ -280,28 +387,45 @@ func addKnown(known map[string]string, secret string) {
+ 	known[base64.RawURLEncoding.EncodeToString([]byte(secret))] = m
+ }
  
++// openFile opens a secret file; tests replace it to count what is read.
++var openFile = func(path string) (io.ReadCloser, error) { return os.Open(path) }
++
  // readSecrets extracts credentials from one file, chosen by its name:
  // .json and .yaml/.yml by key name, .env by value, anything else one per line.
 -func readSecrets(path string) []string {
+-	raw, errRead := os.ReadFile(path)
+-	if errRead != nil {
+-		return nil
 +// ok is false when the file cannot be read or parsed, e.g. mid-rewrite.
 +func readSecrets(path string) (secrets []string, ok bool) {
- 	raw, errRead := os.ReadFile(path)
- 	if errRead != nil {
--		return nil
++	f, errOpen := openFile(path)
++	if errOpen != nil {
 +		return nil, false
  	}
++	defer f.Close()
  	name := strings.ToLower(filepath.Base(path))
  	switch {
  	case strings.HasSuffix(name, ".json"):
++		raw, errRead := io.ReadAll(f)
++		if errRead != nil {
++			return nil, false
++		}
  		var v any
  		if json.Unmarshal(raw, &v) != nil {
 -			return nil
@@ -1664,6 +1793,10 @@ index dfcf395..f375a49 100644
 -		return collectSecrets(v, false)
 +		return collectSecrets(v, false), true
  	case strings.HasSuffix(name, ".yaml") || strings.HasSuffix(name, ".yml"):
++		raw, errRead := io.ReadAll(f)
++		if errRead != nil {
++			return nil, false
++		}
  		var v any
  		if yaml.Unmarshal(raw, &v) != nil {
 -			return nil
@@ -1672,9 +1805,14 @@ index dfcf395..f375a49 100644
 -		return collectSecrets(v, false)
 +		return collectSecrets(v, false), true
  	case name == ".env" || strings.HasSuffix(name, ".env"):
++		raw, errRead := io.ReadAll(f)
++		if errRead != nil {
++			return nil, false
++		}
  		var out []string
  		sc := bufio.NewScanner(bytes.NewReader(raw))
-@@ -313,8 +371,13 @@ func readSecrets(path string) []string {
+ 		for sc.Scan() {
+@@ -313,8 +437,30 @@ func readSecrets(path string) []string {
  				out = append(out, strings.Trim(strings.TrimSpace(value), `"'`))
  			}
  		}
@@ -1682,14 +1820,31 @@ index dfcf395..f375a49 100644
 +		return out, true
  	default:
 +		// A binary file such as the proxy's kv.db holds no line secrets; its
-+		// fragments would only grow the set on every rewrite.
++		// fragments would only grow the set on every rewrite. A NUL in the
++		// first sniffSize bytes settles it without reading the rest.
++		head := make([]byte, sniffSize)
++		n, errHead := io.ReadFull(f, head)
++		if errHead != nil && errHead != io.EOF && errHead != io.ErrUnexpectedEOF {
++			return nil, false
++		}
++		raw := head[:n]
 +		if bytes.IndexByte(raw, 0) >= 0 {
 +			return nil, true
++		}
++		if n == sniffSize {
++			rest, errRest := io.ReadAll(f)
++			if errRest != nil {
++				return nil, false
++			}
++			raw = append(raw, rest...)
++			if bytes.IndexByte(raw, 0) >= 0 {
++				return nil, true
++			}
 +		}
  		var out []string
  		sc := bufio.NewScanner(bytes.NewReader(raw))
  		for sc.Scan() {
-@@ -322,7 +385,7 @@ func readSecrets(path string) []string {
+@@ -322,7 +468,7 @@ func readSecrets(path string) []string {
  				out = append(out, line)
  			}
  		}
@@ -1699,10 +1854,18 @@ index dfcf395..f375a49 100644
  }
  
 diff --git a/plugins/clickhouse-sink/redact/redact_test.go b/plugins/clickhouse-sink/redact/redact_test.go
-index ab5590e..d202d53 100644
+index ab5590e..426333d 100644
 --- a/plugins/clickhouse-sink/redact/redact_test.go
 +++ b/plugins/clickhouse-sink/redact/redact_test.go
-@@ -136,3 +136,35 @@ func TestRedactorPicksUpRotatedToken(t *testing.T) {
+@@ -1,6 +1,7 @@
+ package redact
+ 
+ import (
++	"io"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -136,3 +137,287 @@ func TestRedactorPicksUpRotatedToken(t *testing.T) {
  		t.Errorf("rotated token survived: %s", row.RequestBody)
  	}
  }
@@ -1736,6 +1899,258 @@ index ab5590e..d202d53 100644
 +	}
 +	if len(r.Failed()) != 0 {
 +		t.Errorf("a binary file was reported as failed: %v", r.Failed())
++	}
++}
++
++// countReads replaces openFile for the test and returns per-path opens and
++// bytes read.
++func countReads(t *testing.T) (opens, bytesRead map[string]int) {
++	t.Helper()
++	opens, bytesRead = map[string]int{}, map[string]int{}
++	var mu sync.Mutex
++	orig := openFile
++	openFile = func(path string) (io.ReadCloser, error) {
++		f, errOpen := orig(path)
++		if errOpen != nil {
++			return nil, errOpen
++		}
++		mu.Lock()
++		opens[path]++
++		mu.Unlock()
++		return &countingReader{ReadCloser: f, add: func(n int) {
++			mu.Lock()
++			bytesRead[path] += n
++			mu.Unlock()
++		}}, nil
++	}
++	t.Cleanup(func() { openFile = orig })
++	return opens, bytesRead
++}
++
++type countingReader struct {
++	io.ReadCloser
++	add func(int)
++}
++
++func (c *countingReader) Read(p []byte) (int, error) {
++	n, err := c.ReadCloser.Read(p)
++	c.add(n)
++	return n, err
++}
++
++// setMtime gives path an mtime old enough that its cached read is trusted.
++func setMtime(t *testing.T, path string, mtime time.Time) {
++	t.Helper()
++	if errTouch := os.Chtimes(path, mtime, mtime); errTouch != nil {
++		t.Fatal(errTouch)
++	}
++}
++
++// recheck runs the next periodic check.
++func recheck(r *Redactor) {
++	r.mu.Lock()
++	next := r.lastCheck.Add(reloadInterval)
++	r.mu.Unlock()
++	r.reloadIfStale(next)
++}
++
++func knows(r *Redactor, secret string) bool {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	_, ok := r.known[secret]
++	return ok
++}
++
++func TestLargeBinaryFileIsReadOnlyUpToSniffSize(t *testing.T) {
++	authDir, _ := writeSecretFiles(t)
++	db := filepath.Join(authDir, "kv.db")
++	tail := "tail-line-secret-0123456789abcdef"
++	writeFile(t, db, "\x00\x00bolt\n"+strings.Repeat("a", 1<<20)+"\n"+tail+"\n")
++	opens, bytesRead := countReads(t)
++	r := mustNew(t)
++	r.Configure([]string{authDir}, nil)
++	if opens[db] != 1 || bytesRead[db] > sniffSize {
++		t.Errorf("kv.db: %d opens, %d bytes read; want 1 open, at most %d bytes", opens[db], bytesRead[db], sniffSize)
++	}
++	if knows(r, tail) {
++		t.Error("a line from a binary file was learned")
++	}
++	if !knows(r, knownToken) || len(r.Failed()) != 0 {
++		t.Errorf("auth token learned = %v, failed = %v", knows(r, knownToken), r.Failed())
++	}
++}
++
++func TestNulAfterSniffSizeStillMarksBinary(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "secrets.txt")
++	head := "head-line-secret-0123456789abcdef"
++	writeFile(t, path, head+"\n"+strings.Repeat("b", 2*sniffSize)+"\n\x00\n")
++	r := mustNew(t)
++	r.Configure([]string{path}, nil)
++	if knows(r, head) {
++		t.Error("a file with a NUL past the sniff size was read as text")
++	}
++	if len(r.Failed()) != 0 {
++		t.Errorf("failed = %v", r.Failed())
++	}
++}
++
++func TestLargeTextFileIsReadInFull(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "secrets.txt")
++	tail := "tail-line-secret-0123456789abcdef"
++	writeFile(t, path, strings.Repeat("# padding\n", sniffSize)+tail+"\n")
++	r := mustNew(t)
++	r.Configure([]string{path}, nil)
++	if !knows(r, tail) {
++		t.Error("a secret past the sniff size in a text file was not learned")
++	}
++}
++
++func TestReloadReadsOnlyChangedFiles(t *testing.T) {
++	authDir, env := writeSecretFiles(t)
++	db := filepath.Join(authDir, "kv.db")
++	writeFile(t, db, "\x00\x00bolt\n")
++	auth := filepath.Join(authDir, "codex-me.json")
++	past := time.Now().Add(-time.Hour)
++	for _, p := range []string{auth, env, db} {
++		setMtime(t, p, past)
++	}
++	opens, _ := countReads(t)
++	r := mustNew(t)
++	r.Configure([]string{authDir, env}, nil)
++	for _, p := range []string{auth, env, db} {
++		if opens[p] != 1 {
++			t.Fatalf("first load opened %s %d times", p, opens[p])
++		}
++	}
++	before := r.Loads()
++
++	// Nothing changed: nothing is read.
++	recheck(r)
++	// The database is rewritten: only it is read again.
++	writeFile(t, db, "\x00\x00bolt\nother\n")
++	setMtime(t, db, past.Add(time.Minute))
++	recheck(r)
++	if opens[db] != 2 || opens[auth] != 1 || opens[env] != 1 {
++		t.Errorf("opens after a kv.db rewrite: db=%d auth=%d env=%d; want 2, 1, 1", opens[db], opens[auth], opens[env])
++	}
++	if r.Loads() != before || !knows(r, knownToken) || !knows(r, envSecret) {
++		t.Errorf("loads %d -> %d, token known = %v, env known = %v", before, r.Loads(), knows(r, knownToken), knows(r, envSecret))
++	}
++}
++
++func TestRotatedTokenIsLearnedWithinOneReload(t *testing.T) {
++	authDir, _ := writeSecretFiles(t)
++	auth := filepath.Join(authDir, "codex-me.json")
++	past := time.Now().Add(-time.Hour)
++	setMtime(t, auth, past)
++	r := mustNew(t)
++	r.Configure([]string{authDir}, nil)
++	before := r.Loads()
++
++	// Same length as knownToken, so the file keeps its size.
++	rotated := "oauth-access-token-fedcba9876543210"
++	writeFile(t, auth, `{"email":"me@example.com","token":{"access_token":"`+rotated+`","expiry":"2026"}}`)
++	setMtime(t, auth, past.Add(time.Second))
++	recheck(r)
++	if !knows(r, rotated) || !knows(r, knownToken) {
++		t.Errorf("rotated known = %v, old token kept = %v", knows(r, rotated), knows(r, knownToken))
++	}
++	if r.Loads() == before {
++		t.Error("a new secret did not count as a new load")
++	}
++}
++
++func TestRecentlyModifiedFileIsReadAgain(t *testing.T) {
++	authDir, _ := writeSecretFiles(t)
++	auth := filepath.Join(authDir, "codex-me.json")
++	mtime := time.Now()
++	setMtime(t, auth, mtime)
++	r := mustNew(t)
++	r.Configure([]string{authDir}, nil)
++
++	// Rewritten within the timestamp granularity: same size, same mtime.
++	rotated := "oauth-access-token-fedcba9876543210"
++	writeFile(t, auth, `{"email":"me@example.com","token":{"access_token":"`+rotated+`","expiry":"2026"}}`)
++	setMtime(t, auth, mtime)
++	recheck(r)
++	if !knows(r, rotated) {
++		t.Error("a rewrite with an unchanged mtime and size was missed")
++	}
++}
++
++func TestReplacedFileWithSameMtimeAndSizeIsReadAgain(t *testing.T) {
++	authDir, _ := writeSecretFiles(t)
++	auth := filepath.Join(authDir, "codex-me.json")
++	past := time.Now().Add(-time.Hour)
++	setMtime(t, auth, past)
++	r := mustNew(t)
++	r.Configure([]string{authDir}, nil)
++
++	rotated := "oauth-access-token-fedcba9876543210"
++	tmp := filepath.Join(t.TempDir(), "new.json")
++	writeFile(t, tmp, `{"email":"me@example.com","token":{"access_token":"`+rotated+`","expiry":"2026"}}`)
++	setMtime(t, tmp, past)
++	if errRename := os.Rename(tmp, auth); errRename != nil {
++		t.Fatal(errRename)
++	}
++	recheck(r)
++	if !knows(r, rotated) {
++		t.Error("a file replaced by rename with the same mtime and size was missed")
++	}
++}
++
++func TestFailedReadIsRetried(t *testing.T) {
++	authDir, _ := writeSecretFiles(t)
++	auth := filepath.Join(authDir, "codex-me.json")
++	other := filepath.Join(authDir, "other.json")
++	past := time.Now().Add(-time.Hour)
++	writeFile(t, other, `{"token":"other-access-token-0123456789"}`)
++	setMtime(t, auth, past)
++	setMtime(t, other, past)
++	writeFile(t, auth, `{"token":{"access_token":"half-writ`)
++	setMtime(t, auth, past)
++	opens, _ := countReads(t)
++	r := mustNew(t)
++	r.Configure([]string{authDir}, nil)
++	if got := r.Failed(); len(got) != 1 || got[0] != auth {
++		t.Fatalf("failed = %v, want [%s]", got, auth)
++	}
++
++	// Unchanged and still broken: retried, and still reported.
++	recheck(r)
++	if opens[auth] != 2 || opens[other] != 1 {
++		t.Errorf("opens: auth=%d other=%d; want 2, 1", opens[auth], opens[other])
++	}
++	if len(r.Failed()) != 1 {
++		t.Errorf("failed = %v", r.Failed())
++	}
++
++	rotated := "rotated-access-token-aaaabbbbccccdddd"
++	writeFile(t, auth, `{"token":{"access_token":"`+rotated+`"}}`)
++	setMtime(t, auth, past)
++	recheck(r)
++	if len(r.Failed()) != 0 || !knows(r, rotated) || !knows(r, "other-access-token-0123456789") {
++		t.Errorf("after repair: failed = %v, rotated known = %v", r.Failed(), knows(r, rotated))
++	}
++}
++
++func TestResizedFileWithSameMtimeIsReadAgain(t *testing.T) {
++	authDir, _ := writeSecretFiles(t)
++	auth := filepath.Join(authDir, "codex-me.json")
++	past := time.Now().Add(-time.Hour)
++	setMtime(t, auth, past)
++	r := mustNew(t)
++	r.Configure([]string{authDir}, nil)
++
++	// Rewritten in place with a longer token, then given back its old mtime.
++	rotated := "oauth-access-token-0123456789abcdef-longer"
++	writeFile(t, auth, `{"email":"me@example.com","token":{"access_token":"`+rotated+`","expiry":"2026"}}`)
++	setMtime(t, auth, past)
++	recheck(r)
++	if !knows(r, rotated) {
++		t.Error("a rewrite that changed only the size was missed")
 +	}
 +}
 diff --git a/plugins/clickhouse-sink/redact_fields_test.go b/plugins/clickhouse-sink/redact_fields_test.go
