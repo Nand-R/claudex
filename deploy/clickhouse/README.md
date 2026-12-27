@@ -140,6 +140,9 @@ drops the rest:
   2 × 50 MB, and each container's Docker log 3 × 10 MB.
 - The collector and deriver have Go memory limits under their container
   limits, so a burst slows them down instead of getting them killed.
+- CPU is capped per container (ClickHouse 2, collector 2, deriver 1), and
+  ClickHouse's caches and background metrics are sized for a shared host
+  (`config.xml`), so the stack cannot take the cores agents need.
 
 Never run the deriver's `--rebuild` once raw bodies have expired: it would
 re-derive those requests from empty bodies and lose their messages. If the
