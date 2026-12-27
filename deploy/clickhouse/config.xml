@@ -25,6 +25,19 @@
     <session_log remove="remove"/>
     <opentelemetry_span_log remove="remove"/>
     <blob_storage_log remove="remove"/>
+    <error_log remove="remove"/>
+
+    <!-- Sized for a few inserts a second on a host shared with agents, not for
+         a dedicated server: the defaults refresh metrics every second, start a
+         512-thread schedule pool and reserve 4 GB mark and index caches. Merge
+         threads are bounded by the container's cpus instead: their minimum is
+         tied to MergeTree mutation settings. -->
+    <asynchronous_metrics_update_period_s>60</asynchronous_metrics_update_period_s>
+    <background_schedule_pool_size>16</background_schedule_pool_size>
+    <mark_cache_size>268435456</mark_cache_size>
+    <index_mark_cache_size>67108864</index_mark_cache_size>
+    <uncompressed_cache_size>0</uncompressed_cache_size>
+
     <query_log replace="replace">
         <database>system</database>
         <table>query_log</table>

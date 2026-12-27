@@ -7,7 +7,7 @@
         <claudex_writer>
             <password from_env="CLAUDEX_WRITER_PASSWORD"/>
             <networks><ip>::/0</ip></networks>
-            <profile>default</profile>
+            <profile>writer</profile>
             <quota>default</quota>
             <grants>
                 <query>GRANT CREATE DATABASE, CREATE TABLE, CREATE VIEW, DROP TABLE, DROP VIEW, ALTER, INSERT, SELECT, TRUNCATE ON cliproxy.*</query>
@@ -27,6 +27,11 @@
     </users>
 
     <profiles>
+        <!-- Inserts and the deriver's polls are most queries; logging each one
+             only grows query_log. Searches by claudex_reader stay logged. -->
+        <writer>
+            <log_queries>0</log_queries>
+        </writer>
         <reader>
             <!-- 2 lets clients set format options but not change data or limits. -->
             <readonly>2</readonly>
