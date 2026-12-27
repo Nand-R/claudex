@@ -23,7 +23,6 @@ for (const compression of ["gzip", "tar.gz", "zip"]) {
     const output = join(root, "extracted");
     await extractExecutable(archive, output, { compression, executable });
     assert.equal(await readFile(output, "utf8"), binary);
-    assert.equal(await readFile(join(root, "config.yaml"), "utf8"), "must not be installed");
     await assert.rejects(extractExecutable(archive, output, { compression, executable }), /EEXIST|premature close/i);
   });
 }

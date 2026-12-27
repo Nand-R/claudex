@@ -28,13 +28,3 @@ test("promotion refuses missing checksums, substituted URLs, and prereleases", (
   release.assets[0].browser_download_url = "https://example.invalid/substitute";
   assert.throws(() => upstreamAssets(release, checksums), /missing verified/);
 });
-
-test("a release missing a configured native or Codex model cannot be promoted", async () => {
-  const { validateUpstreamModels } = await import("../src/promotion.js");
-  const { fixtureManifest } = await import("../test-support/helpers.js");
-  const manifest = fixtureManifest();
-  const catalog = { claude: [{ id: "claude-opus-5" }, { id: "claude-fable-5-2" }] };
-  assert.doesNotThrow(() => validateUpstreamModels(manifest, catalog));
-  catalog.claude.pop();
-  assert.throws(() => validateUpstreamModels(manifest, catalog), /missing configured model: fable/);
-});

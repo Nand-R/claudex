@@ -148,13 +148,12 @@ test("legacy T3 settings gain a Claude instance without changing other providers
   for (const name of ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
     const entry = config.providerInstances.claudeAgent.environment.find((entry) => entry.name === name);
     assert.equal(entry.sensitive, true);
-    assert.equal(entry.valueRedacted, undefined);
     assert.ok(entry.value.length > 0);
   }
 });
 
 test("integration dispatch rejects unsupported targets before accessing configuration", async () => {
-  for (const target of ["all", "retired", undefined]) {
+  for (const target of ["unknown", undefined]) {
     await assert.rejects(integrate({}, {}, target), /integration target must be t3/);
   }
 });

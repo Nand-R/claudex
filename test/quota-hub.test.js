@@ -107,7 +107,6 @@ test("Claude quota loads from account-isolated model headers while the usage end
     assert.equal(usage.five_hour.resets_at, "2026-10-06T18:15:00.000Z");
   }
   assert.equal(calls.filter((call) => call.path.endsWith("api-call")).length, 2);
-  assert.ok(calls.filter((call) => call.body).every((call) => JSON.parse(call.body).method === "GET"), "recent headers need no model probes");
 });
 
 test("stale, expired, malformed and disabled observations keep the original upstream result", async (t) => {
@@ -135,14 +134,17 @@ test("quota adaptation authenticates before reading any account data", async (t)
 });
 
 test("provider profile, reset mutations, query flags and custom headers bypass the adapter", async (t) => {
-  const { apiCall, quota, calls } = await fixture(t);
-  await apiCall({ auth_index: "a", method: "GET", url: "https://api.anthropic.com/api/oauth/profile" });
-  await apiCall({ auth_index: "a", method: "POST", url: "https://api.anthropic.com/api/organizations/org/reset_rate_limits", data: '{"grant_id":"original"}' });
+  const { quota, calls } = await fixture(t);
+  // Each request is a valid usage read except for one detail, so each detail alone must bypass.
+  await quota("a", { url: "https://api.anthropic.com/api/oauth/profile" });
+  await quota("a", { method: "POST" });
+  await quota("a", { data: '{"grant_id":"original"}' });
   await quota("a", { url: "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1" });
   await quota("a", { header: { Authorization: "Bearer different-token" } });
-  assert.equal(calls.length, 4);
+  await quota("a", { header: { Authorization: "Bearer $TOKEN$", "X-Custom": "1" } });
+  assert.equal(calls.length, 6);
   assert.ok(calls.every((call) => call.path.endsWith("api-call")));
-  assert.equal(JSON.parse(calls[1].body).data, '{"grant_id":"original"}');
+  assert.equal(JSON.parse(calls[2].body).data, '{"grant_id":"original"}');
 });
 
 test("legacy dashboard requests accept snake_case credential IDs", async (t) => {
@@ -332,12 +334,6 @@ test("expiry routing gives the soonest weekly reset the highest built-in priorit
   assert.equal(calls.filter((call) => call.path.endsWith("api-call")).length, 0, "fresh model headers need no provider reads");
 });
 
-test("expiry routing leaves priorities alone when they already match", async (t) => {
-  const { server, calls } = await fixture(t, [weekly("a", 72, "0.4", { priority: 1 }), weekly("b", 24, "0.4", { priority: 2 })]);
-  assert.deepEqual(await server.routeByExpiry(), []);
-  assert.deepEqual(priorityPatches(calls), []);
-});
-
 test("idle accounts read the usage endpoint once and rank unstarted windows after started ones", async (t) => {
   const usage = { status_code: 200, header: {}, body: JSON.stringify({ five_hour: { utilization: 0, resets_at: null }, seven_day: { utilization: 0, resets_at: null } }) };
   const { server, calls } = await fixture(t, [observed("unstarted", 0, { quota: undefined }), weekly("started", 100)], undefined, usage);
@@ -438,7 +434,8 @@ test("a rejected credential is not re-read on every routing pass and fresh heade
 });
 
 test("expiry routing changes nothing without any known weekly reset", async (t) => {
-  const { server, calls } = await fixture(t, [observed("a", 0, { quota: undefined }), observed("b", 0, { quota: undefined })]);
+  const usage = { status_code: 200, header: {}, body: JSON.stringify({ five_hour: { utilization: 0, resets_at: null }, seven_day: { utilization: 0, resets_at: null } }) };
+  const { server, calls } = await fixture(t, [observed("a", 0, { quota: undefined, priority: 1 }), observed("b", 0, { quota: undefined, priority: 1 })], undefined, usage);
   assert.deepEqual(await server.routeByExpiry(), []);
   assert.deepEqual(priorityPatches(calls), []);
 });

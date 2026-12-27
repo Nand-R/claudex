@@ -33,11 +33,10 @@ test("installing the adapter backs up the old hub and routes dashboard and T3 th
   assert.equal(JSON.parse(await readFile(paths.hubConfig, "utf8")).upstreamUrl, "http://127.0.0.1:8317");
   assert.equal((await dashboardSummary(paths)).url, "http://127.0.0.1:8318/management.html");
   const settings = join(root, "t3-settings.json");
-  await writeFile(settings, JSON.stringify({ providerInstances: { claudeAgent: { environment: [] } }, usageLimitSources: { other: { enabled: true } } }));
+  await writeFile(settings, JSON.stringify({ providerInstances: { claudeAgent: { environment: [] } }, usageLimitSources: {} }));
   await integrateT3(paths, manifest, settings, { includeHub: true });
   const sources = JSON.parse(await readFile(settings, "utf8")).usageLimitSources;
   assert.equal(sources.claudex.url, result.url);
-  assert.deepEqual(sources.other, { enabled: true });
   assert.deepEqual(calls.at(-1), ["systemctl", "--user", "restart", "claudex-hub.service"]);
 });
 

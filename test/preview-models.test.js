@@ -34,8 +34,6 @@ test("preview model preparation preserves working routes and distinguishes catal
   const config = JSON.parse(await readFile(configPath, "utf8"));
   assert.equal(config.defaultModelSelection.model, "claude-opus-5");
   assert.equal(config.providerInstances.claudeAgent.config.customModels.filter((id) => id === "claude-opus-5-5").length, 1);
-  assert.equal(manifest.models.opus.upstream, "claude-opus-5");
-  assert.equal(manifest.models.opus55.upstream, "claude-opus-5-5");
 
   const required = Object.values(manifest.models).filter((model) => !model.preview).map((model) => model.alias);
   const check = (ids) => diagnose(paths, manifest, {

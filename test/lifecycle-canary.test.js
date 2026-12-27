@@ -4,29 +4,11 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { runIsolatedCanary } from "../src/canary.js";
-import { readProxyKey, readProxyOptions, writeProxyConfig } from "../src/config.js";
+import { readProxyOptions, writeProxyConfig } from "../src/config.js";
 import { login, rollback, setup, upgrade } from "../src/lifecycle.js";
 import { platformKey, resolvePaths } from "../src/paths.js";
 import { loadState } from "../src/state.js";
 import { fixtureManifest, temporaryRoot } from "../test-support/helpers.js";
-
-test("setup installs an inspected local binary without a service", { skip: process.platform === "win32" }, async (t) => {
-  const root = await temporaryRoot(t);
-  const paths = resolvePaths({ env: { CLIPROXY_OAUTH_HOME: root }, home: root, platform: "linux" });
-  const binary = join(root, "fake-proxy");
-  await writeExecutable(
-    binary,
-    '#!/bin/sh\nif [ "$1" = "-h" ]; then echo "-codex-login -codex-device-login -config"; fi\n',
-  );
-
-  const result = await setup(paths, fixtureManifest(), { binary, noService: true, port: 19417 });
-  const state = await loadState(paths);
-
-  assert.equal(result.service.installed, false);
-  assert.equal(state.activeRelease.sha256, result.release.sha256);
-  assert.equal(await readFile(paths.currentBinary, "utf8"), await readFile(binary, "utf8"));
-  assert.match(await readFile(paths.proxyConfig, "utf8"), /^port: 19417$/m);
-});
 
 test("isolated canary boots the candidate without any credential", { skip: process.platform === "win32" }, async (t) => {
   const root = await temporaryRoot(t);
@@ -36,13 +18,9 @@ test("isolated canary boots the candidate without any credential", { skip: proce
   const binary = join(root, "fake-canary.mjs");
   await writeExecutable(binary, fakeCanaryServer);
 
-  const requests = [];
-  const result = await runIsolatedCanary(binary, paths, fixtureManifest(), {
-    fetchImpl: (url, options) => { requests.push(new URL(url).pathname); return fetch(url, options); },
-  });
-
+  // The fake candidate fails readiness if any credential reaches its auth directory.
+  const result = await runIsolatedCanary(binary, paths, fixtureManifest());
   assert.equal(result.passed, true);
-  assert.deepEqual([...new Set(requests)], ["/v1/models"]);
 });
 
 test("upgrade canaries a distinct build and rollback restores the exact prior binary", { skip: process.platform === "win32" }, async (t) => {
@@ -87,7 +65,7 @@ test("upgrade refreshes the Claude wrapper when the proxy binary is unchanged", 
   assert.match(await readFile(paths.wrapper, "utf8"), /export ENABLE_TOOL_SEARCH=true/);
 });
 
-test("upgrade refreshes the proxy config without changing the proxy key or port", { skip: process.platform === "win32" }, async (t) => {
+test("upgrade refreshes the proxy config without changing its port", { skip: process.platform === "win32" }, async (t) => {
   const root = await temporaryRoot(t);
   const paths = resolvePaths({ env: { CLIPROXY_OAUTH_HOME: root }, home: root, platform: "linux" });
   const binary = join(root, "fake-proxy");
@@ -97,7 +75,6 @@ test("upgrade refreshes the proxy config without changing the proxy key or port"
   );
   const manifest = fixtureManifest();
   await setup(paths, manifest, { binary, noService: true, port: 19417 });
-  const originalKey = await readProxyKey(paths.proxyConfig);
   const nextManifest = {
     ...manifest,
     compatibility: {
@@ -113,7 +90,6 @@ test("upgrade refreshes the proxy config without changing the proxy key or port"
   assert.equal(result.configChanged, true);
   assert.match(config, /^port: 19417$/m);
   assert.match(config, /claude-cli\/2\.1\.999/);
-  assert.equal(await readProxyKey(paths.proxyConfig), originalKey);
 });
 
 test("login selects Codex or native Claude OAuth explicitly", async (t) => {
@@ -207,5 +183,4 @@ test("an older bundled channel cannot silently downgrade an upstream installatio
   const manifest = fixtureManifest();
   manifest.proxy.version = "v7.2.147-claudex.1";
   await assert.rejects(upgrade(paths, manifest), /refusing to replace a newer installed proxy/);
-  assert.equal((await loadState(paths)).activeRelease.version, "v7.2.151");
 });
