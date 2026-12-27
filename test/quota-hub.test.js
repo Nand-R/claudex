@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request as httpRequest } from "node:http";
 import { once } from "node:events";
-import { createQuotaHub } from "../src/quota-hub.js";
+import { createQuotaHub, stopQuotaHub } from "../src/quota-hub.js";
 
 const now = new Date("2026-10-06T17:15:00Z");
 const managementKey = "test-management-key";
@@ -29,7 +29,7 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], probeResponse, usageResponse) {
+async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], probeResponse, usageResponse, clock = () => now) {
   const calls = [];
   const backend = createServer(async (request, response) => {
     const chunks = [];
@@ -56,7 +56,7 @@ async function fixture(t, files = [observed("a", 0.13), observed("b", 0.07)], pr
     } else response.end(body || '{"original":true}');
   });
   const upstreamUrl = await listen(t, backend);
-  const server = createQuotaHub({ upstreamUrl, managementKey, now: () => now });
+  const server = createQuotaHub({ upstreamUrl, managementKey, now: clock });
   const hub = await listen(t, server);
   const apiCall = (payload, key = managementKey, path = "/v8/management/requests/api-call") => fetch(hub + path, {
     method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
@@ -243,6 +243,26 @@ test("remote model WebSocket upgrades and subsequent bytes reach the original pr
   socket.destroy();
 });
 
+test("stopping the hub ends an open WebSocket instead of waiting for it", async (t) => {
+  const backend = createServer();
+  backend.on("upgrade", (_request, socket) => {
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  });
+  const upstreamUrl = await listen(t, backend);
+  const server = createQuotaHub({ upstreamUrl, managementKey });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const request = httpRequest(`http://127.0.0.1:${server.address().port}/v1/responses`, { headers: { Connection: "Upgrade", Upgrade: "websocket" } });
+  request.end();
+  const [, socket] = await once(request, "upgrade");
+  socket.on("error", () => {});
+  const exited = new Promise((resolve) => stopQuotaHub(server, { graceMs: 50, exit: resolve }));
+  const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("hub kept waiting for the WebSocket")), 2_000).unref());
+  assert.equal(await Promise.race([exited, timeout]), 0);
+  // The client sees its connection end, so it can reconnect to the restarted hub.
+  if (!socket.destroyed) await once(socket, "close");
+});
+
 test("an idle account with a throttled usage endpoint obtains fresh quota from one concurrent model probe", async (t) => {
   const file = observed("idle", 0.1, { quota: undefined });
   const headers = Object.fromEntries(Object.entries(observed("probe", 0.25).quota.signals).map(([key, value]) => [key, [value]]));
@@ -259,8 +279,30 @@ test("an idle account with a throttled usage endpoint obtains fresh quota from o
   const probe = JSON.parse(probes[0].body);
   assert.equal(probe.authIndex, "idle");
   assert.equal(JSON.parse(probe.data).max_tokens, 1);
-  await (await quota("idle")).json();
-  assert.equal(calls.filter((call) => JSON.parse(call.body || '{}').url === "https://api.anthropic.com/v1/messages").length, 2, "completed probes are not cached");
+});
+
+test("T3 polling an idle throttled account reuses a probe for five minutes and keeps its observed time", async (t) => {
+  let clock = now;
+  const headers = Object.fromEntries(Object.entries(observed("probe", 0.25).quota.signals).map(([key, value]) => [key, [value]]));
+  const { quota, calls } = await fixture(t, [observed("idle", 0.1, { quota: undefined })],
+    { status_code: 200, header: headers, body: "{}" }, undefined, () => clock);
+  const observedAt = [];
+  for (let minute = 0; minute < 10; minute++) {
+    clock = new Date(now.getTime() + minute * 60_000);
+    const result = await (await quota("idle")).json();
+    assert.equal(result.header["X-Claudex-Quota-Source"][0], "model-probe");
+    observedAt.push(result.header["X-Claudex-Quota-Observed-At"][0]);
+  }
+  const probes = calls.filter((call) => JSON.parse(call.body || "{}").url === "https://api.anthropic.com/v1/messages").length;
+  assert.equal(probes, 2, `10 polls over 10 minutes sent ${probes} Haiku probes`);
+  const fiveMinutesLater = new Date(now.getTime() + 5 * 60_000).toISOString();
+  assert.deepEqual(observedAt, [...Array(5).fill(now.toISOString()), ...Array(5).fill(fiveMinutesLater)]);
+});
+
+test("failed probes are not reused", async (t) => {
+  const { quota, calls } = await fixture(t, [observed("idle", 0.1, { quota: undefined })]);
+  for (let poll = 0; poll < 2; poll++) assert.equal((await (await quota("idle")).json()).status_code, 429);
+  assert.equal(calls.filter((call) => JSON.parse(call.body || "{}").url === "https://api.anthropic.com/v1/messages").length, 2);
 });
 
 test("quota-exhausted model responses can still report valid usage headers", async (t) => {
@@ -330,6 +372,65 @@ test("idle accounts without a known reset are probed once while the usage endpoi
   assert.equal(probes(), 1);
   await server.routeByExpiry();
   assert.equal(probes(), 1, "a known reset is reused instead of probing again");
+});
+
+const usageReads = (calls) => calls.filter((call) => call.path.endsWith("api-call") && call.body.includes("/api/oauth/usage")).length;
+const modelProbes = (calls) => calls.filter((call) => call.body.includes("https://api.anthropic.com/v1/messages")).length;
+// Runs routing passes 30 s apart, as the hub does, keeping the active account's headers fresh.
+const routingPasses = async (server, files, clock, count) => {
+  const results = [];
+  for (let pass = 0; pass < count; pass++) {
+    files.find((file) => file.auth_index === "active").quota.observed_at = new Date(clock.at - 60_000).toISOString();
+    results.push(await server.routeByExpiry());
+    clock.at += 30_000;
+  }
+  return results;
+};
+const claudeUsageBody = (weeklyResetHours, clock) => JSON.stringify({ five_hour: { utilization: 0, resets_at: null },
+  seven_day: { utilization: 10, resets_at: new Date(clock.at + weeklyResetHours * 3600_000).toISOString() } });
+
+test("a throttled usage read is retried after a backoff instead of re-read and re-probed on every routing pass", async (t) => {
+  const clock = { at: now.getTime() };
+  const usage = { status_code: 429, header: {}, body: '{"error":"rate limited"}' };
+  const files = [observed("idle", 0, { quota: undefined }), weekly("active", 24)];
+  const { server, calls } = await fixture(t, files, undefined, usage, () => new Date(clock.at));
+  const passes = await routingPasses(server, files, clock, 20);
+  assert.ok(passes.every((changes) => changes.length === 0), "an unreadable account still defers routing");
+  // Ten minutes of passes: one read and one probe at the start and one more when the backoff ends.
+  assert.equal(usageReads(calls), 2);
+  assert.equal(modelProbes(calls), 2);
+  Object.assign(usage, { status_code: 200, body: claudeUsageBody(48, clock) });
+  await routingPasses(server, files, clock, 1);
+  assert.equal(usageReads(calls), 3, "the account is read again once the backoff passes");
+  assert.deepEqual(priorityPatches(calls), [{ name: "claude-active.json", priority: 2 }, { name: "claude-idle.json", priority: 1 }]);
+});
+
+test("an outdated window is kept without re-reading the throttled usage endpoint on every routing pass", async (t) => {
+  const clock = { at: now.getTime() };
+  const usage = { status_code: 200, header: {}, body: claudeUsageBody(48, clock) };
+  const files = [observed("idle", 0, { quota: undefined }), weekly("active", 24)];
+  const { server, calls } = await fixture(t, files, undefined, usage, () => new Date(clock.at));
+  const [routed] = await routingPasses(server, files, clock, 1);
+  Object.assign(usage, { status_code: 429, body: '{"error":"rate limited"}' });
+  clock.at = now.getTime() + 31 * 60_000;
+  const passes = await routingPasses(server, files, clock, 20);
+  for (const changes of passes) assert.deepEqual(changes, routed, "routing keeps using the last known window");
+  assert.equal(usageReads(calls), 1 + 2);
+  assert.equal(modelProbes(calls), 0);
+});
+
+test("a rejected credential is not re-read on every routing pass and fresh headers still win", async (t) => {
+  const clock = { at: now.getTime() };
+  const files = [observed("revoked", 0, { quota: undefined }), weekly("active", 24)];
+  const { server, calls } = await fixture(t, files, undefined, { status_code: 401, header: {}, body: '{"error":"invalid token"}' }, () => new Date(clock.at));
+  const passes = await routingPasses(server, files, clock, 20);
+  const ranked = [{ provider: "claude", auth_index: "active", priority: 2 }, { provider: "claude", auth_index: "revoked", priority: 1 }];
+  for (const changes of passes) assert.deepEqual(changes, ranked);
+  assert.equal(usageReads(calls), 2);
+  assert.equal(modelProbes(calls), 0);
+  files[0].quota = { ...weekly("revoked", 12).quota, observed_at: new Date(clock.at - 60_000).toISOString() };
+  assert.deepEqual((await routingPasses(server, files, clock, 1))[0], [{ provider: "claude", auth_index: "revoked", priority: 2 }, { provider: "claude", auth_index: "active", priority: 1 }]);
+  assert.equal(usageReads(calls), 2, "observed headers need no provider read");
 });
 
 test("expiry routing changes nothing without any known weekly reset", async (t) => {
@@ -402,4 +503,79 @@ test("paused Codex accounts resume when no account has plan usage left", async (
     codex("pro", 100, 120, { priority: 1 })]);
   await server.routeByExpiry();
   assert.deepEqual(priorityPatches(calls).filter((patch) => "disabled" in patch), [{ name: "codex-plus.json", disabled: false, note: "" }]);
+});
+
+// A hub whose upstream is a function: upstream(path, payload, signal) returns a JSON body or throws.
+async function stubbedHub(t, upstream) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const payload = init.body ? JSON.parse(init.body) : undefined;
+    calls.push(payload?.url ?? url.pathname);
+    const body = await upstream(url.pathname, payload, init.signal);
+    return new Response(JSON.stringify(body), { status: body?.status ?? 200 });
+  };
+  const hub = await listen(t, createQuotaHub({ upstreamUrl: "http://127.0.0.1:1", managementKey, now: () => now, fetchImpl }));
+  const status = async () => {
+    const response = await fetch(`${hub}/v0/management/quota-scheduler/status`, { headers: { Authorization: `Bearer ${managementKey}` } });
+    return { status: response.status, body: await response.json() };
+  };
+  return { calls, status, reads: () => calls.filter((call) => call.startsWith("https://")).length };
+}
+const codexFiles = (count) => Array.from({ length: count }, (_, index) => ({ name: `codex-${index}.json`, auth_index: `x${index}`, type: "codex", provider: "codex", account_id: `acct-${index}` }));
+const codexUsage = (used) => ({ status_code: 200, header: {}, body: JSON.stringify({ plan_type: "pro", rate_limit: {
+  primary_window: { used_percent: used, reset_at: now.getTime() / 1000 + 3600, limit_window_seconds: 18000 } } }) });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const hang = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+
+test("concurrent status polls share one set of upstream reads", async (t) => {
+  const { calls, status } = await stubbedHub(t, async (path) => {
+    await sleep(100);
+    return path === "/v0/management/auth-files" ? { files: codexFiles(3) } : codexUsage(12);
+  });
+  const results = await Promise.all(Array.from({ length: 5 }, status));
+  assert.equal(calls.length, 4, "one account list and one usage read per account");
+  for (const result of results) assert.deepEqual(result, results[0]);
+  assert.equal(results[0].status, 200);
+  assert.deepEqual(Object.keys(results[0].body.accounts), ["codex-0.json", "codex-1.json", "codex-2.json"]);
+});
+
+test("a status poll after an earlier one completes reads upstream again", async (t) => {
+  let used = 0;
+  const { calls, status } = await stubbedHub(t, async (path) => path === "/v0/management/auth-files" ? { files: codexFiles(1) } : codexUsage(++used));
+  assert.equal((await status()).body.accounts["codex-0.json"].five_hour.used_percent, 1);
+  assert.equal((await status()).body.accounts["codex-0.json"].five_hour.used_percent, 2);
+  assert.equal(calls.length, 4);
+});
+
+test("a failed status read fails every waiting poll and the next poll retries", async (t) => {
+  let fail = true;
+  const { calls, status } = await stubbedHub(t, async (path) => {
+    await sleep(50);
+    if (path === "/v0/management/auth-files") return fail ? { status: 500 } : { files: codexFiles(1) };
+    return codexUsage(12);
+  });
+  const failed = await Promise.all(Array.from({ length: 3 }, status));
+  assert.deepEqual(failed.map((result) => result.status), [502, 502, 502]);
+  assert.equal(calls.length, 1);
+  fail = false;
+  assert.equal((await status()).status, 200);
+  assert.equal(calls.length, 3);
+});
+
+test("hung upstream reads end status polls at the existing read timeout", async (t) => {
+  const hungList = await stubbedHub(t, (path, payload, signal) => hang(signal));
+  const hungReads = await stubbedHub(t, (path, payload, signal) => path === "/v0/management/auth-files" ? { files: codexFiles(300) } : hang(signal));
+  const started = performance.now();
+  const timed = async (poll) => ({ ...await poll(), ms: performance.now() - started });
+  const [lists, read] = await Promise.all([Promise.all(Array.from({ length: 3 }, () => timed(hungList.status))), timed(hungReads.status)]);
+  for (const result of lists) {
+    assert.equal(result.status, 502);
+    assert.ok(result.ms > 7_500 && result.ms < 10_000, `${result.ms} ms`);
+  }
+  assert.equal(hungList.calls.length, 1);
+  assert.equal(read.status, 200);
+  assert.ok(read.ms > 7_500 && read.ms < 10_000, `${read.ms} ms`);
+  assert.equal(Object.keys(read.body.accounts).length, 300);
+  assert.ok(Object.values(read.body.accounts).every((account) => !account.five_hour.known));
+  assert.equal(hungReads.reads(), 300);
 });

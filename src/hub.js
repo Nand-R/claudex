@@ -48,6 +48,7 @@ Type=simple
 ExecStart=${quote(process.execPath)} ${quote(scriptPath)} --config ${quote(paths.hubConfig)}
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=10
 NoNewPrivileges=true
 PrivateTmp=true
 

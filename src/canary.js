@@ -10,19 +10,20 @@ import { atomicWrite, ensureDir, randomSecret, sleep } from "./util.js";
 // With request logging on, it first tries the candidate with claudex-tap and reports whether the
 // host registered it. A missing, changed or incompatible tap never fails the canary: the candidate
 // is then checked without plugins and logging is paused on activation.
-export async function runIsolatedCanary(binary, paths, manifest, { fetchImpl = fetch } = {}) {
+// tapWaitMs bounds how long a ready candidate may take to log the tap's registration.
+export async function runIsolatedCanary(binary, paths, manifest, { fetchImpl = fetch, tapWaitMs = 5_000 } = {}) {
   if (!(await readProxyOptions(paths.proxyConfig)).requestLog) return bootCanary(binary, paths, manifest, { fetchImpl });
   if (!(await tapVerified(paths, manifest))) {
     return { ...(await bootCanary(binary, paths, manifest, { fetchImpl })), requestLog: "unavailable" };
   }
   try {
-    const result = await bootCanary(binary, paths, manifest, { fetchImpl, withTap: true });
+    const result = await bootCanary(binary, paths, manifest, { fetchImpl, withTap: true, tapWaitMs });
     if (result.tapRegistered) return { passed: true, port: result.port, requestLog: "ok" };
   } catch {}
   return { ...(await bootCanary(binary, paths, manifest, { fetchImpl })), requestLog: "incompatible" };
 }
 
-async function bootCanary(binary, paths, manifest, { fetchImpl, withTap = false }) {
+async function bootCanary(binary, paths, manifest, { fetchImpl, withTap = false, tapWaitMs = 0 }) {
   const root = await mkdtemp(join(tmpdir(), "claudex-canary-"));
   const authDir = join(root, "auth");
   const configPath = join(root, "config.yaml");
@@ -51,7 +52,7 @@ async function bootCanary(binary, paths, manifest, { fetchImpl, withTap = false 
   try {
     await waitForModels(port, proxyKey, child, fetchImpl, () => spawnError);
     if (!withTap) return { passed: true, port };
-    for (let attempt = 0; attempt < 50 && !tapRegistered(log); attempt += 1) await sleep(100);
+    for (const deadline = Date.now() + tapWaitMs; !tapRegistered(log) && Date.now() < deadline; ) await sleep(100);
     return { passed: true, port, tapRegistered: tapRegistered(log) };
   } finally {
     child.kill("SIGTERM");
