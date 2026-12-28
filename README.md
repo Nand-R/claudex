@@ -80,6 +80,8 @@ Run `claudex update` (shared clients skip this) and rerun
 removes retired GPT registrations, and migrates retired GPT defaults to their
 native Claude replacements. Start a new provider session to pick up the
 refreshed environment.
+If nothing changed, it leaves T3's settings untouched. Otherwise a running T3
+applies the change at once, which can interrupt running Claude threads.
 
 ## Upgrade policy
 

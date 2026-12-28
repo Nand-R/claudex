@@ -1,5 +1,6 @@
-import { copyFile, readFile, stat } from "node:fs/promises";
+import { chmod, copyFile, readFile, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { atomicWrite, ensureDir, exists, readJson } from "./util.js";
 import { claudeEnvironment, writeClaudeWrapper } from "./wrapper.js";
 import { readProxyKey, readProxyOptions, readProxySummary, readQuotaHubConfig } from "./config.js";
@@ -65,6 +66,7 @@ export async function integrateCodex(paths, configPath) {
 export async function integrateT3(paths, manifest, configPath, { includeHub = false, removeHub = false } = {}) {
   if (includeHub && removeHub) throw new Error("--with-hub and --without-hub cannot be used together");
   const config = await loadExistingConfig(configPath, "T3 Code");
+  const original = structuredClone(config);
   // T3 still hydrates providers.<driver> when no explicit instance exists.
   // Materialize only Claude's instance, preserving its legacy settings and all other drivers.
   if (config.providerInstances === undefined && config.providers && typeof config.providers === "object" && !Array.isArray(config.providers)) {
@@ -104,20 +106,14 @@ export async function integrateT3(paths, manifest, configPath, { includeHub = fa
   provider.environment = provider.environment.filter(({ name }) => !legacyModelOverrides.has(name));
   for (const [name, value] of Object.entries(env)) {
     if (name === "ANTHROPIC_AUTH_TOKEN") continue;
-    provider.environment = upsertEnvironment(provider.environment, name, value, false);
+    provider.environment = upsertEnvironment(provider.environment, { name, value, sensitive: false });
   }
-  provider.environment = upsertEnvironment(
-    provider.environment,
-    "ANTHROPIC_AUTH_TOKEN",
-    env.ANTHROPIC_AUTH_TOKEN,
-    true,
-  );
-  provider.environment = upsertEnvironment(
-    provider.environment,
-    "ANTHROPIC_API_KEY",
-    env.ANTHROPIC_AUTH_TOKEN,
-    true,
-  );
+  for (const name of ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]) {
+    provider.environment = upsertEnvironment(
+      provider.environment,
+      await credentialEntry(configPath, name, env.ANTHROPIC_AUTH_TOKEN),
+    );
+  }
   if (includeHub || removeHub) {
     const sources = config.usageLimitSources;
     if (sources !== undefined && (!sources || typeof sources !== "object" || Array.isArray(sources))) {
@@ -135,25 +131,34 @@ export async function integrateT3(paths, manifest, configPath, { includeHub = fa
       } };
     } else if (sources) delete sources.claudex;
   }
-  const backup = await backupAndWrite(paths, configPath, config, 0o600);
+  // T3 restarts every running Claude thread when these entries change, so leave a current file alone.
+  const changed = !isDeepStrictEqual(config, original);
+  let backup;
+  if (changed) backup = await backupAndWrite(paths, configPath, config, 0o600);
+  else if (process.platform !== "win32") await chmod(configPath, 0o600);
   // Shared clients cannot run `update`, so integration also refreshes the terminal wrapper.
   await writeClaudeWrapper(paths);
-  return { target: "t3", path: configPath, backup };
+  return { target: "t3", path: configPath, backup, changed };
 }
 
-function upsertEnvironment(environment, name, value, sensitive) {
-  const next = environment.map((entry) => ({ ...entry }));
-  const existing = next.find((entry) => entry.name === name);
-  if (existing) {
-    existing.value = value;
-    existing.sensitive = sensitive;
-    // T3 resolves valueRedacted entries from its secret store, ignoring inline values.
-    // We write a fresh credential; sensitive still keeps it out of UI responses.
-    delete existing.valueRedacted;
-  } else {
-    next.push({ name, value, sensitive });
-  }
-  return next;
+// T3 keeps sensitive values in its secret store and marks the entry `valueRedacted`.
+// Refer to the stored key when it is current. Otherwise write the key inline, and T3
+// moves it into the store the next time it saves settings.
+async function credentialEntry(configPath, name, value) {
+  const encode = (text) => Buffer.from(text, "utf8").toString("base64url");
+  const secret = join(dirname(configPath), "secrets", `provider-env-${encode("claudeAgent")}-${encode(name)}.bin`);
+  const stored = await readFile(secret, "utf8").catch(() => undefined);
+  return stored === value
+    ? { name, value: "", sensitive: true, valueRedacted: true }
+    : { name, value, sensitive: true };
+}
+
+function upsertEnvironment(environment, entry) {
+  const index = environment.findIndex(({ name }) => name === entry.name);
+  if (index < 0) return [...environment, entry];
+  // T3 ignores the inline value of a valueRedacted entry, so never carry the old marker over.
+  const { valueRedacted, ...existing } = environment[index];
+  return environment.with(index, { ...existing, ...entry });
 }
 
 async function loadExistingConfig(path, product) {
@@ -176,7 +181,6 @@ async function backupFile(paths, path) {
   const backup = join(directory, `${basename(path)}.${suffix}.bak`);
   await copyFile(path, backup);
   if (process.platform !== "win32") {
-    const { chmod } = await import("node:fs/promises");
     await chmod(backup, metadata.mode & 0o777);
   }
   return backup;
