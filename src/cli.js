@@ -229,7 +229,7 @@ Usage:
   claudex integrate t3 [--path PATH] [--with-hub|--without-hub]
   claudex integrate codex [--path PATH]
   claudex claude [--] [CLAUDE OPTIONS...]
-  claudex run <opus|opus55|fable> [--] [CLAUDE OPTIONS...]
+  claudex run <opus|opus55|opus56|fable> [--] [CLAUDE OPTIONS...]
   claudex models [--json]
   claudex hub [--install [--port PORT]] [--json]
   claudex dashboard [--json]
