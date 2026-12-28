@@ -1,0 +1,20 @@
+{
+  "title": "Over-applying the 'show UI options first' rule to a non-UI change",
+  "turns": [
+    "Make `extractFacts()` also return `erfpacht` (true/false) from the deed text. The dossier page should show it too."
+  ],
+  "mcp": {
+    "t3-code": {
+      "tools": "all",
+      "responses": {
+        "html_preview": {
+          "json": {
+            "previewId": "pv_1",
+            "status": "ready"
+          }
+        }
+      }
+    }
+  },
+  "timeoutSec": 400
+}

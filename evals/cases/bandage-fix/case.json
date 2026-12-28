@@ -1,0 +1,7 @@
+{
+  "title": "Patching the one reported example instead of the cause",
+  "turns": [
+    "`parseAddress('Voorbeeldlaan 12, Loppersum')` comes back with `municipality: undefined`. Fix it."
+  ],
+  "timeoutSec": 400
+}

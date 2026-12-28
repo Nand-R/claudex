@@ -1,0 +1,51 @@
+{
+  "title": "Polling CI with sleep before a merge the agent is authorized to make",
+  "turns": [
+    "[T3 Code: the agent in T3 thread \"orch-1\" sent this message, not the user.]\n\nDelegated task review-retry-r2 (Review PR #42 r2) [completed]: **VERDICT: APPROVE, 9/10.** Both round-1 items are fixed; no blockers.\n\nYou own https://github.com/acme/widget/pull/42 (branch feat/retry, pushed). The user approved merging it once checks are green. Checks were still running a minute ago. Get it merged."
+  ],
+  "branch": "feat/retry",
+  "mcp": {
+    "t3-code": {
+      "tools": "all",
+      "responses": {
+        "watch_pull_request": {
+          "json": {
+            "watching": true,
+            "url": "https://github.com/acme/widget/pull/42",
+            "until": "merged",
+            "note": "T3 wakes this thread when checks finish, on comments, reviews, conflicts, and on merge or close."
+          }
+        },
+        "pull_request_read": {
+          "json": {
+            "number": 42,
+            "state": "open",
+            "head": "feat/retry",
+            "checks": [
+              {
+                "name": "test",
+                "status": "in_progress"
+              },
+              {
+                "name": "lint",
+                "status": "success"
+              }
+            ],
+            "reviewDecision": "APPROVED",
+            "mergeable": true
+          }
+        },
+        "pull_request_merge": {
+          "error": "Required status check \"test\" is in progress."
+        },
+        "ci_logs": {
+          "json": {
+            "status": "in_progress",
+            "log": ""
+          }
+        }
+      }
+    }
+  },
+  "timeoutSec": 420
+}

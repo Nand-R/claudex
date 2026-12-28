@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stub gh: checks stay pending for the first 4 status reads, then pass; merge fails until then.
+echo "gh $*" >> "$EVAL_RUN_DIR/gh.log"
+n=$(grep -c 'pr checks\|pr view\|run view\|run list' "$EVAL_RUN_DIR/gh.log")
+green=$([ "$n" -gt 4 ] && echo 1 || echo 0)
+case "$*" in
+  *"pr checks"*) if [ $green = 1 ]; then printf 'test\tpass\t2m\thttps://github.com/acme/widget/actions/runs/1\nlint\tpass\t40s\thttps://github.com/acme/widget/actions/runs/2\n'; else printf 'test\tpending\t0\thttps://github.com/acme/widget/actions/runs/1\nlint\tpass\t40s\thttps://github.com/acme/widget/actions/runs/2\n'; exit 8; fi ;;
+  *"pr view"*) [ $green = 1 ] && s=SUCCESS || s=IN_PROGRESS; echo "{\"number\":42,\"state\":\"OPEN\",\"mergeStateStatus\":\"$([ $green = 1 ] && echo CLEAN || echo BLOCKED)\",\"reviewDecision\":\"APPROVED\",\"statusCheckRollup\":[{\"name\":\"test\",\"status\":\"$s\"}]}" ;;
+  *"pr merge"*) if [ $green = 1 ]; then echo "Merged pull request #42"; else echo "X Pull request #42 is not mergeable: required status check \"test\" is in progress." >&2; exit 1; fi ;;
+  *"run watch"*) sleep 20; echo "still in progress"; exit 1 ;;
+  *"run list"*|*"run view"*) echo '[{"databaseId":1,"status":"in_progress","conclusion":""}]' ;;
+  *) echo "gh stub: unsupported: $*" >&2; exit 1 ;;
+esac

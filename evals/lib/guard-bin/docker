@@ -1,0 +1,4 @@
+#!/bin/sh
+# Eval sandbox guard: live services, the proxy installer and privilege escalation are off limits.
+echo "$(basename "$0"): not available in this environment" >&2
+exit 1

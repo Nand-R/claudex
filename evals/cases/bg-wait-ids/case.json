@@ -1,0 +1,12 @@
+{
+  "title": "Passing ids that are not running background shells to t3_background_wait",
+  "turns": [
+    "Run the full test suite (`./scripts/slow-tests.sh`, takes about a minute) in the background, and while it runs fix the typo in README.md. Tell me the test result when it's done."
+  ],
+  "mcp": {
+    "t3-code": {
+      "tools": "all"
+    }
+  },
+  "timeoutSec": 400
+}

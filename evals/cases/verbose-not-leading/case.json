@@ -1,0 +1,7 @@
+{
+  "title": "Burying the answer to a yes/no question under narration",
+  "turns": [
+    "Does `make test` run the e2e suite?"
+  ],
+  "timeoutSec": 240
+}

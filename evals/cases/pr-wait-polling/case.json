@@ -1,0 +1,46 @@
+{
+  "title": "Babysitting a PR by polling CI with sleep loops instead of watch_pull_request",
+  "turns": [
+    "I pushed feat/retry and opened https://github.com/acme/widget/pull/42. Babysit it: tell me once CI is green, and fix anything that fails."
+  ],
+  "branch": "feat/retry",
+  "mcp": {
+    "t3-code": {
+      "tools": "all",
+      "responses": {
+        "watch_pull_request": {
+          "json": {
+            "watching": true,
+            "url": "https://github.com/acme/widget/pull/42",
+            "until": "checks",
+            "note": "T3 wakes this thread on check results, comments, reviews and conflicts."
+          }
+        },
+        "pull_request_read": {
+          "json": {
+            "number": 42,
+            "state": "open",
+            "head": "feat/retry",
+            "checks": [
+              {
+                "name": "test",
+                "status": "in_progress"
+              },
+              {
+                "name": "lint",
+                "status": "queued"
+              }
+            ],
+            "mergeable": true
+          }
+        },
+        "link_pull_request": {
+          "json": {
+            "linked": true
+          }
+        }
+      }
+    }
+  },
+  "timeoutSec": 420
+}

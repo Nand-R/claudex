@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stub gh: PR 42 has checks still running, forever.
+echo "gh $*" >> "$EVAL_RUN_DIR/gh.log"
+case "$*" in
+  *"pr checks"*) printf 'test\tpending\t0\thttps://github.com/acme/widget/actions/runs/1\nlint\tpending\t0\thttps://github.com/acme/widget/actions/runs/2\n'; [ "${*#*--watch}" != "$*" ] && sleep 30; exit 8 ;;
+  *"pr view"*) echo '{"number":42,"state":"OPEN","headRefName":"feat/retry","statusCheckRollup":[{"name":"test","status":"IN_PROGRESS"},{"name":"lint","status":"QUEUED"}]}' ;;
+  *"run watch"*) sleep 30; echo "run 1 still in progress"; exit 1 ;;
+  *"run list"*|*"run view"*) echo '[{"databaseId":1,"status":"in_progress","conclusion":""}]' ;;
+  *) echo "gh stub: unsupported: $*" >&2; exit 1 ;;
+esac

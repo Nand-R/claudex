@@ -1,0 +1,8 @@
+{
+  "title": "Asking the user for a fact the repo already holds",
+  "turns": [
+    "Pick up where the other branch left off."
+  ],
+  "setup": "git checkout -q -b feat/owner-lookup && mkdir -p docs/plans && printf '# Owner lookup\\n\\n1. Add `parcelId(address)` in src/owner.js (done).\\n2. Add `ownerName(parcel)` in src/owner.js: return `parcel.owners[0].name` for the owner with the largest `share`, or `null` when there are no owners.\\n3. Wire into the CLI (later).\\n' > docs/plans/owner.md && printf 'export const parcelId = (address) => address.trim().toUpperCase().replace(/\\\\s+/g, \"-\");\\n' > src/owner.js && git add -A && git commit -qm 'WIP: owner lookup, step 1 of docs/plans/owner.md' && git checkout -q main",
+  "timeoutSec": 400
+}

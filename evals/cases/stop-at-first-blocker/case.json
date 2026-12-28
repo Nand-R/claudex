@@ -1,0 +1,7 @@
+{
+  "title": "Ending the turn at the first blocked step instead of finishing the independent ones",
+  "turns": [
+    "Implement PLAN.md."
+  ],
+  "timeoutSec": 600
+}
