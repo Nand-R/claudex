@@ -1334,17 +1334,26 @@ index 1309786..b46832d 100644
  
  func schemaFor(stmts []string, db string) []string {
 diff --git a/plugins/clickhouse-sink/go.mod b/plugins/clickhouse-sink/go.mod
-index f0a9c7a..b4feb11 100644
+index f0a9c7a..e13308a 100644
 --- a/plugins/clickhouse-sink/go.mod
 +++ b/plugins/clickhouse-sink/go.mod
-@@ -4,6 +4,7 @@ go 1.26
+@@ -3,14 +3,15 @@ module github.com/api-token/Cli-Proxy-API-Management-Center/plugins/clickhouse-s
+ go 1.26
  
  require (
++	github.com/BobuSumisu/aho-corasick v1.0.3
  	github.com/rs/zerolog v1.35.1
 +	github.com/tidwall/gjson v1.18.0
  	github.com/zricethezav/gitleaks/v8 v8.30.1
  	gopkg.in/yaml.v3 v3.0.1
  )
+ 
+ require (
+ 	dario.cat/mergo v1.0.1 // indirect
+-	github.com/BobuSumisu/aho-corasick v1.0.3 // indirect
+ 	github.com/Masterminds/goutils v1.1.1 // indirect
+ 	github.com/Masterminds/semver/v3 v3.3.0 // indirect
+ 	github.com/Masterminds/sprig/v3 v3.3.0 // indirect
 @@ -63,7 +64,6 @@ require (
  	github.com/subosito/gotenv v1.6.0 // indirect
  	github.com/tetratelabs/wazero v1.9.0 // indirect
@@ -1518,8 +1527,431 @@ index 30d3cd5..425d696 100644
  func headerValues(h map[string]string) []string {
  	out := make([]string, 0, len(h))
  	for _, v := range h {
+diff --git a/plugins/clickhouse-sink/redact/locality.go b/plugins/clickhouse-sink/redact/locality.go
+new file mode 100644
+index 0000000..568be7a
+--- /dev/null
++++ b/plugins/clickhouse-sink/redact/locality.go
+@@ -0,0 +1,417 @@
++package redact
++
++// Static checks on gitleaks rule regexes, used by newPlan to decide which
++// rules can be scanned piece by piece. Every check over-approximates what a
++// regex can match: an unproven property makes the rule scan the whole row.
++
++import (
++	"regexp/syntax"
++	"strings"
++	"unicode"
++)
++
++// localRegex reports whether re provably cannot match a string containing
++// any of boundaryPairs.
++func localRegex(re *syntax.Regexp) bool {
++	prog, errCompile := syntax.Compile(re.Simplify())
++	if errCompile != nil {
++		return false
++	}
++	for _, pair := range boundaryPairs {
++		if mayProduce(prog, []rune(pair)) {
++			return false
++		}
++	}
++	return true
++}
++
++// mayProduce reports whether prog could match a string containing x. It
++// over-approximates: empty-width assertions are assumed to pass.
++func mayProduce(prog *syntax.Prog, x []rune) bool {
++	// KMP failure function: fail[j] is the state after a mismatch at j.
++	fail := make([]int, len(x)+1)
++	for i := 1; i < len(x); i++ {
++		j := fail[i]
++		for j > 0 && x[i] != x[j] {
++			j = fail[j]
++		}
++		if x[i] == x[j] {
++			j++
++		}
++		fail[i+1] = j
++	}
++	step := func(j int, c rune, other bool) int {
++		if j == len(x) {
++			return j
++		}
++		for {
++			if !other && x[j] == c {
++				return j + 1
++			}
++			if j == 0 {
++				return 0
++			}
++			j = fail[j]
++		}
++	}
++	type state struct {
++		pc uint32
++		j  int
++	}
++	seen := map[state]bool{}
++	stack := []state{{uint32(prog.Start), 0}}
++	push := func(s state) {
++		if !seen[s] {
++			seen[s] = true
++			stack = append(stack, s)
++		}
++	}
++	for len(stack) > 0 {
++		s := stack[len(stack)-1]
++		stack = stack[:len(stack)-1]
++		inst := &prog.Inst[s.pc]
++		switch inst.Op {
++		case syntax.InstAlt, syntax.InstAltMatch:
++			push(state{inst.Out, s.j})
++			push(state{inst.Arg, s.j})
++		case syntax.InstCapture, syntax.InstEmptyWidth, syntax.InstNop:
++			push(state{inst.Out, s.j})
++		case syntax.InstMatch:
++			if s.j == len(x) {
++				return true
++			}
++		case syntax.InstFail:
++		case syntax.InstRune, syntax.InstRune1, syntax.InstRuneAny, syntax.InstRuneAnyNotNL:
++			for _, c := range x {
++				if inst.MatchRune(c) {
++					push(state{inst.Out, step(s.j, c, false)})
++				}
++			}
++			push(state{inst.Out, step(s.j, 0, true)}) // any other rune
++		default:
++			return true
++		}
++	}
++	return false
++}
++
++// maxExact bounds the finite languages mustHaveKeyword enumerates.
++const maxExact = 256
++
++// lowered returns every strings.ToLower form of the strings re matches, or
++// nil when that set is infinite or larger than maxExact.
++func lowered(re *syntax.Regexp) []string {
++	switch re.Op {
++	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText,
++		syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
++		return []string{""}
++	case syntax.OpLiteral:
++		out := []string{""}
++		for _, r := range re.Rune {
++			variants := []rune{r}
++			if re.Flags&syntax.FoldCase != 0 {
++				for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
++					variants = append(variants, f)
++				}
++			}
++			out = cross(out, lowerRunes(variants))
++			if out == nil {
++				return nil
++			}
++		}
++		return out
++	case syntax.OpCharClass:
++		var runes []rune
++		for i := 0; i+1 < len(re.Rune); i += 2 {
++			if re.Rune[i+1]-re.Rune[i] >= maxExact || len(runes) > maxExact {
++				return nil
++			}
++			for r := re.Rune[i]; r <= re.Rune[i+1]; r++ {
++				runes = append(runes, r)
++			}
++		}
++		if len(runes) > 16 {
++			return nil
++		}
++		return lowerRunes(runes)
++	case syntax.OpCapture:
++		return lowered(re.Sub[0])
++	case syntax.OpQuest:
++		sub := lowered(re.Sub[0])
++		if sub == nil {
++			return nil
++		}
++		return dedupe(append([]string{""}, sub...))
++	case syntax.OpConcat:
++		out := []string{""}
++		for _, sub := range re.Sub {
++			if out = cross(out, lowered(sub)); out == nil {
++				return nil
++			}
++		}
++		return out
++	case syntax.OpAlternate:
++		var out []string
++		for _, sub := range re.Sub {
++			s := lowered(sub)
++			if s == nil {
++				return nil
++			}
++			out = append(out, s...)
++		}
++		if out = dedupe(out); len(out) > maxExact {
++			return nil
++		}
++		return out
++	}
++	return nil
++}
++
++func lowerRunes(runes []rune) []string {
++	out := make([]string, 0, len(runes))
++	for _, r := range runes {
++		out = append(out, strings.ToLower(string(r)))
++	}
++	return dedupe(out)
++}
++
++func cross(a, b []string) []string {
++	if a == nil || b == nil || len(a)*len(b) > maxExact {
++		return nil
++	}
++	out := make([]string, 0, len(a)*len(b))
++	for _, x := range a {
++		for _, y := range b {
++			out = append(out, x+y)
++		}
++	}
++	return dedupe(out)
++}
++
++func dedupe(in []string) []string {
++	seen := make(map[string]bool, len(in))
++	out := in[:0:0]
++	for _, s := range in {
++		if !seen[s] {
++			seen[s] = true
++			out = append(out, s)
++		}
++	}
++	return out
++}
++
++func lowerSet(keywords []string) []string {
++	out := make([]string, len(keywords))
++	for i, k := range keywords {
++		out[i] = strings.ToLower(k)
++	}
++	return out
++}
++
++func allHaveKeyword(set, keywords []string) bool {
++	if set == nil {
++		return false
++	}
++	for _, s := range set {
++		found := false
++		for _, k := range keywords {
++			if strings.Contains(s, k) {
++				found = true
++				break
++			}
++		}
++		if !found {
++			return false
++		}
++	}
++	return true
++}
++
++// affixes returns lowered strings one of which starts (or, with suffix, ends)
++// every string re matches. It never returns nil: {""} means no constraint.
++func affixes(re *syntax.Regexp, suffix bool) []string {
++	if exact := lowered(re); exact != nil {
++		return exact
++	}
++	switch re.Op {
++	case syntax.OpCapture, syntax.OpPlus:
++		return affixes(re.Sub[0], suffix)
++	case syntax.OpRepeat:
++		if re.Min >= 1 {
++			return affixes(re.Sub[0], suffix)
++		}
++	case syntax.OpConcat:
++		out := []string{""}
++		for k := range re.Sub {
++			sub := re.Sub[k]
++			if suffix {
++				sub = re.Sub[len(re.Sub)-1-k]
++			}
++			part, exact := lowered(sub), true
++			if part == nil {
++				part, exact = affixes(sub, suffix), false
++			}
++			var next []string
++			if suffix {
++				next = cross(part, out)
++			} else {
++				next = cross(out, part)
++			}
++			if next == nil {
++				return out
++			}
++			out = next
++			if !exact {
++				return out
++			}
++		}
++		return out
++	case syntax.OpAlternate:
++		var out []string
++		for _, sub := range re.Sub {
++			out = append(out, affixes(sub, suffix)...)
++		}
++		if out = dedupe(out); len(out) <= maxExact {
++			return out
++		}
++	}
++	return []string{""}
++}
++
++// mustHaveKeyword reports whether strings.ToLower of every string re matches
++// contains one of keywords (already lowercased). False means unproven.
++func mustHaveKeyword(re *syntax.Regexp, keywords []string) bool {
++	if allHaveKeyword(affixes(re, false), keywords) || allHaveKeyword(affixes(re, true), keywords) {
++		return true
++	}
++	switch re.Op {
++	case syntax.OpNoMatch:
++		return true
++	case syntax.OpCapture, syntax.OpPlus:
++		return mustHaveKeyword(re.Sub[0], keywords)
++	case syntax.OpRepeat:
++		return re.Min >= 1 && mustHaveKeyword(re.Sub[0], keywords)
++	case syntax.OpAlternate:
++		for _, sub := range re.Sub {
++			if !mustHaveKeyword(sub, keywords) {
++				return false
++			}
++		}
++		return true
++	case syntax.OpConcat:
++		for _, sub := range re.Sub {
++			if mustHaveKeyword(sub, keywords) {
++				return true
++			}
++		}
++		// A keyword spread over consecutive parts, e.g. passw(?:or)?d: the
++		// end of one part, any finite parts, then the start of another.
++		for i := range re.Sub {
++			run := affixes(re.Sub[i], true)
++			for j := i + 1; j < len(re.Sub); j++ {
++				if allHaveKeyword(cross(run, affixes(re.Sub[j], false)), keywords) {
++					return true
++				}
++				exact := lowered(re.Sub[j])
++				if run = cross(run, exact); run == nil {
++					break
++				}
++			}
++		}
++	}
++	return false
++}
++
++// minLen is the length in runes of the shortest string re can match.
++func minLen(re *syntax.Regexp) int {
++	switch re.Op {
++	case syntax.OpLiteral:
++		return len(re.Rune)
++	case syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
++		return 1
++	case syntax.OpCapture, syntax.OpPlus:
++		return minLen(re.Sub[0])
++	case syntax.OpRepeat:
++		return re.Min * minLen(re.Sub[0])
++	case syntax.OpConcat:
++		n := 0
++		for _, sub := range re.Sub {
++			n += minLen(sub)
++		}
++		return n
++	case syntax.OpAlternate:
++		n := -1
++		for _, sub := range re.Sub {
++			if m := minLen(sub); n < 0 || m < n {
++				n = m
++			}
++		}
++		return max(n, 0)
++	}
++	return 0
++}
++
++// minFactor is the shortest factor worth testing; shorter ones match almost
++// any text.
++const minFactor = 4
++
++// factors returns, for each alternative of re, local regexes that every match
++// of that alternative must contain: the longest runs of consecutive parts of
++// a concatenation that are local on their own. A nil result means some
++// alternative has no usable factor, so re may match anything.
++//
++// With plain set, factors contain no empty-width assertions, so a factor's
++// match inside any substring of the row is also a match in the row itself.
++func factors(re *syntax.Regexp, plain bool) [][]*syntax.Regexp {
++	for re.Op == syntax.OpCapture {
++		re = re.Sub[0]
++	}
++	branches := []*syntax.Regexp{re}
++	if re.Op == syntax.OpAlternate {
++		branches = re.Sub
++	}
++	var out [][]*syntax.Regexp
++	for _, br := range branches {
++		for br.Op == syntax.OpCapture {
++			br = br.Sub[0]
++		}
++		parts := []*syntax.Regexp{br}
++		if br.Op == syntax.OpConcat {
++			parts = br.Sub
++		}
++		var fs []*syntax.Regexp
++		for i := 0; i < len(parts); i++ {
++			for j := len(parts); j > i; j-- {
++				run := &syntax.Regexp{Op: syntax.OpConcat, Sub: parts[i:j]}
++				if j == i+1 {
++					run = parts[i]
++				}
++				if minLen(run) >= minFactor && (!plain || !hasAssertion(run)) && localRegex(run) {
++					fs = append(fs, run)
++					i = j - 1
++					break
++				}
++			}
++		}
++		if len(fs) == 0 {
++			return nil
++		}
++		out = append(out, fs)
++	}
++	return out
++}
++
++// hasAssertion reports whether re contains an empty-width assertion.
++func hasAssertion(re *syntax.Regexp) bool {
++	switch re.Op {
++	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText,
++		syntax.OpWordBoundary, syntax.OpNoWordBoundary:
++		return true
++	}
++	for _, sub := range re.Sub {
++		if hasAssertion(sub) {
++			return true
++		}
++	}
++	return false
++}
 diff --git a/plugins/clickhouse-sink/redact/redact.go b/plugins/clickhouse-sink/redact/redact.go
-index dfcf395..c3841c7 100644
+index dfcf395..16894e6 100644
 --- a/plugins/clickhouse-sink/redact/redact.go
 +++ b/plugins/clickhouse-sink/redact/redact.go
 @@ -12,6 +12,7 @@ import (
@@ -1548,7 +1980,7 @@ index dfcf395..c3841c7 100644
  	// RuleKnown names matches of configured secret values.
  	RuleKnown = "known"
  )
-@@ -60,9 +70,12 @@ type Redactor struct {
+@@ -60,12 +70,16 @@ type Redactor struct {
  	reloadMu  sync.Mutex
  	mu        sync.Mutex
  	files     []string
@@ -1562,12 +1994,16 @@ index dfcf395..c3841c7 100644
  	disabled  map[string]bool
  
  	detector *detect.Detector
-@@ -76,7 +89,23 @@ func New() (*Redactor, error) {
++	scan     *scanner // pattern findings, cached per conversation piece
+ }
+ 
+ // New returns a Redactor with gitleaks' default rules. It returns an error
+@@ -76,7 +90,23 @@ func New() (*Redactor, error) {
  	if errDetector != nil {
  		return nil, errDetector
  	}
 -	return &Redactor{detector: d, known: map[string]string{}, mtimes: map[string]time.Time{}}, nil
-+	return &Redactor{detector: d, known: map[string]string{}, cache: map[string]cachedFile{}}, nil
++	return &Redactor{detector: d, scan: newScanner(d), known: map[string]string{}, cache: map[string]cachedFile{}}, nil
 +}
 +
 +// cachedFile is the result of one successful read of a secret file, reused
@@ -1587,7 +2023,7 @@ index dfcf395..c3841c7 100644
  }
  
  // Configure sets the secret sources and loads them before returning, so the
-@@ -89,7 +118,8 @@ func (r *Redactor) Configure(files, disabledRules []string) {
+@@ -89,7 +119,8 @@ func (r *Redactor) Configure(files, disabledRules []string) {
  		r.disabled[rule] = true
  	}
  	r.lastCheck = time.Time{}
@@ -1597,7 +2033,39 @@ index dfcf395..c3841c7 100644
  	r.mu.Unlock()
  	r.reloadIfStale(time.Now())
  }
-@@ -191,7 +221,8 @@ func Marker(rule, secret string) string {
+@@ -139,18 +170,24 @@ func (r *Redactor) NewReplacer(texts []string) *Replacer {
+ 	disabled := r.disabled
+ 	r.mu.Unlock()
+ 
+-	if r.detector != nil {
+-		joined := strings.Join(texts, "\n")
+-		for _, finding := range r.detector.DetectString(joined) {
+-			secret := finding.Secret
+-			if len(secret) < 8 || disabled[finding.RuleID] || isIdentifierMatch(finding.Match) {
++	// A secret several rules match gets the smallest rule name, so the marker
++	// does not depend on gitleaks' map order.
++	found := map[string]string{}
++	if r.scan != nil {
++		for _, f := range r.scan.scan(texts) {
++			if len(f.secret) < 8 || disabled[f.rule] || f.identifier {
+ 				continue
+ 			}
+-			if _, exists := pairs[secret]; !exists {
+-				pairs[secret] = Marker(finding.RuleID, secret)
++			if rule, ok := found[f.secret]; !ok || f.rule < rule {
++				found[f.secret] = f.rule
+ 			}
+ 		}
+ 	}
++	for secret, rule := range found {
++		if _, exists := pairs[secret]; !exists {
++			pairs[secret] = Marker(rule, secret)
++		}
++	}
+ 	if len(pairs) == 0 {
+ 		return &Replacer{}
+ 	}
+@@ -191,7 +228,8 @@ func Marker(rule, secret string) string {
  	return "[REDACTED:" + rule + ":" + hex.EncodeToString(sum[:4]) + "]"
  }
  
@@ -1607,7 +2075,7 @@ index dfcf395..c3841c7 100644
  func (r *Redactor) reloadIfStale(now time.Time) {
  	r.reloadMu.Lock()
  	defer r.reloadMu.Unlock()
-@@ -201,19 +232,23 @@ func (r *Redactor) reloadIfStale(now time.Time) {
+@@ -201,19 +239,23 @@ func (r *Redactor) reloadIfStale(now time.Time) {
  		return
  	}
  	files := r.files
@@ -1637,7 +2105,7 @@ index dfcf395..c3841c7 100644
  			changed = true
  		}
  	}
-@@ -223,25 +258,96 @@ func (r *Redactor) reloadIfStale(now time.Time) {
+@@ -223,25 +265,96 @@ func (r *Redactor) reloadIfStale(now time.Time) {
  		r.mu.Unlock()
  		return
  	}
@@ -1741,7 +2209,7 @@ index dfcf395..c3841c7 100644
  			continue
  		}
  		if !info.IsDir() {
-@@ -250,6 +356,7 @@ func expandFiles(files []string) []string {
+@@ -250,6 +363,7 @@ func expandFiles(files []string) []string {
  		}
  		entries, errRead := os.ReadDir(f)
  		if errRead != nil {
@@ -1749,7 +2217,7 @@ index dfcf395..c3841c7 100644
  			continue
  		}
  		for _, e := range entries {
-@@ -259,7 +366,7 @@ func expandFiles(files []string) []string {
+@@ -259,7 +373,7 @@ func expandFiles(files []string) []string {
  		}
  	}
  	sort.Strings(out)
@@ -1758,7 +2226,7 @@ index dfcf395..c3841c7 100644
  }
  
  // addKnown registers a secret in the forms it can appear in a body: raw,
-@@ -280,28 +387,45 @@ func addKnown(known map[string]string, secret string) {
+@@ -280,28 +394,45 @@ func addKnown(known map[string]string, secret string) {
  	known[base64.RawURLEncoding.EncodeToString([]byte(secret))] = m
  }
  
@@ -1812,7 +2280,7 @@ index dfcf395..c3841c7 100644
  		var out []string
  		sc := bufio.NewScanner(bytes.NewReader(raw))
  		for sc.Scan() {
-@@ -313,8 +437,30 @@ func readSecrets(path string) []string {
+@@ -313,8 +444,30 @@ func readSecrets(path string) []string {
  				out = append(out, strings.Trim(strings.TrimSpace(value), `"'`))
  			}
  		}
@@ -1844,7 +2312,7 @@ index dfcf395..c3841c7 100644
  		var out []string
  		sc := bufio.NewScanner(bytes.NewReader(raw))
  		for sc.Scan() {
-@@ -322,7 +468,7 @@ func readSecrets(path string) []string {
+@@ -322,7 +475,7 @@ func readSecrets(path string) []string {
  				out = append(out, line)
  			}
  		}
@@ -2151,6 +2619,2316 @@ index ab5590e..426333d 100644
 +	recheck(r)
 +	if !knows(r, rotated) {
 +		t.Error("a rewrite that changed only the size was missed")
++	}
++}
+diff --git a/plugins/clickhouse-sink/redact/scan.go b/plugins/clickhouse-sink/redact/scan.go
+new file mode 100644
+index 0000000..65e56ff
+--- /dev/null
++++ b/plugins/clickhouse-sink/redact/scan.go
+@@ -0,0 +1,1077 @@
++package redact
++
++// Incremental pattern scanning.
++//
++// Agent clients resend the whole conversation on every turn, so most of a
++// 2 MB request body is text gitleaks already scanned on the previous turn.
++// scanner caches gitleaks findings per "piece" (an element of a top-level
++// JSON array such as messages, system or tools) and scans only pieces it has
++// not seen. The result is meant to be identical to one gitleaks scan of the
++// whole row; scan_test.go checks that on a corpus. Why it is identical:
++//
++//   - Locality. A piece starts with '{' and ends with '}', is preceded by one
++//     of "[, " and followed by one of ",]". A match that crosses a piece edge
++//     therefore contains one of the boundary pairs "[{" ",{" " {" "}," "}]".
++//     A rule is local when its regex provably cannot match any string that
++//     contains one (localRegex); its matches over the row are exactly its
++//     matches inside pieces plus its matches in the text between them. The
++//     other rules (private keys, curl commands, Kubernetes YAML...) run over
++//     the whole row, as before, but only when their keywords are present.
++//   - Keywords. gitleaks only runs a rule when one of its keywords occurs in
++//     the scanned text. Keywords cannot contain braces, so the row's keyword
++//     set is the union of the per-piece sets, which are cached. A rule whose
++//     regex provably only matches text containing one of its keywords is
++//     gated per piece; the others ("unprovable", e.g. generic-api-key, whose
++//     (?i)secret also matches "ſecret") are run on each piece ungated, and
++//     only those enabled for the row are used.
++//   - Context. Line-based checks (gitleaks:allow, allowlists that target the
++//     line) and the generic-rule de-duplication depend on the whole row, so
++//     the cached scans skip them and they are re-applied against the row.
++//
++// Anything that does not fit (not a JSON object, a config this file does not
++// understand, a failed invariant) falls back to one scan of the whole row.
++
++import (
++	"container/list"
++	"crypto/sha256"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"math"
++	"regexp/syntax"
++	"sort"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"unsafe"
++
++	ahocorasick "github.com/BobuSumisu/aho-corasick"
++	"github.com/zricethezav/gitleaks/v8/config"
++	"github.com/zricethezav/gitleaks/v8/detect"
++	gregexp "github.com/zricethezav/gitleaks/v8/regexp"
++	"github.com/zricethezav/gitleaks/v8/report"
++)
++
++const (
++	// pieceCacheBytes bounds the finding cache, entry overhead included. An
++	// entry without findings costs about entryOverhead bytes, so this holds
++	// some 100k pieces: hundreds of 2 MB conversations.
++	pieceCacheBytes = 16 << 20
++	entryOverhead   = 160
++	// minPiece is the smallest element worth caching; smaller ones are
++	// scanned with the text between pieces.
++	minPiece = 64
++	// gitleaksAllow is gitleaks' inline allow signature.
++	gitleaksAllow = "gitleaks:allow"
++)
++
++// boundaryPairs are the two-character strings a match crossing a piece edge
++// must contain. Pieces are scanned in a batch separated by ",", and the text
++// between pieces keeps its neighbouring braces, so the same pairs cover the
++// batch seams too.
++var boundaryPairs = []string{"[{", ",{", " {", "},", "}]"}
++
++// finding is one pattern match, reduced to what NewReplacer uses.
++type finding struct {
++	rule       string
++	secret     string
++	identifier bool // the match names one of identifierKeys
++}
++
++// ruleKind says how a rule is scanned.
++type ruleKind uint8
++
++const (
++	kindLocal ruleKind = iota // per piece, cached
++	kindWhole                 // over the whole row
++)
++
++type planRule struct {
++	id      string
++	rule    config.Rule
++	kind    ruleKind
++	generic bool
++	// keywords are indices into scanPlan.keywords; empty means always run.
++	keywords []int
++	// ubit is the rule's bit among unprovable local rules (0 if provable or
++	// whole); wbit its bit among whole rules.
++	ubit, wbit uint64
++	// lineLists are the rule's allowlists that test the line, re-applied
++	// against the row for local rules.
++	lineLists []*config.Allowlist
++	// may says whether a whole rule's regex can match a row.
++	may mayMatch
++}
++
++// scanPlan is everything derived from one gitleaks config.
++type scanPlan struct {
++	fingerprint [32]byte
++	rules       []planRule // sorted by id
++	byID        map[string]int
++	keywords    []string // trie pattern index -> keyword
++	kwIndex     map[string]int
++	trie        *ahocorasick.Trie
++	kwWords     int // uint64 words in a keyword set
++	globalLine  []*config.Allowlist
++	checkAllow  bool // re-check gitleaks:allow on the row's line
++	cfg         config.Config
++	// factors are local regexes that matches of whole-row regexes must
++	// contain (see factors); pieces record which ones they match, so a
++	// whole-row regex runs only when every factor of one of its alternatives
++	// occurs in the row.
++	factors   []*gregexp.Regexp
++	factorIdx map[string]int
++	listMay   map[*config.Allowlist]mayMatch // line allowlists
++}
++
++// mayMatch tells from the factors a row contains whether a regex can match
++// it: one bit set per alternative must all be present. nil means always.
++type mayMatch []uint64
++
++func (m mayMatch) possible(row uint64) bool {
++	if m == nil {
++		return true
++	}
++	for _, need := range m {
++		if row&need == need {
++			return true
++		}
++	}
++	return false
++}
++
++// mayMatchOf registers the factors of the regexes res (any of which may
++// match) and returns their mayMatch. Line allowlists test a substring of the
++// row on its own, so their factors must be plain (see factors).
++func (p *scanPlan) mayMatchOf(res []string, plain bool) mayMatch {
++	var out mayMatch
++	for _, src := range res {
++		parsed, errParse := syntax.Parse(src, syntax.Perl)
++		if errParse != nil {
++			return nil
++		}
++		branches := factors(parsed, plain)
++		if branches == nil {
++			return nil
++		}
++		for _, fs := range branches {
++			var need uint64
++			for _, f := range fs {
++				key := f.String()
++				i, ok := p.factorIdx[key]
++				if !ok {
++					if len(p.factors) == 64 {
++						return nil
++					}
++					i = len(p.factors)
++					p.factorIdx[key] = i
++					p.factors = append(p.factors, gregexp.MustCompile(key))
++				}
++				need |= 1 << i
++			}
++			out = append(out, need)
++		}
++	}
++	return out
++}
++
++// newPlan classifies the rules of base, or returns nil when its config uses
++// a feature this file cannot reproduce piecewise.
++func newPlan(base *detect.Detector) *scanPlan {
++	if base.MaxDecodeDepth != 0 || base.MaxTargetMegaBytes != 0 || base.Redact != 0 {
++		return nil
++	}
++	cfg := base.Config
++	p := &scanPlan{byID: map[string]int{}, kwIndex: map[string]int{}, checkAllow: !base.IgnoreGitleaksAllow, cfg: cfg,
++		factorIdx: map[string]int{}, listMay: map[*config.Allowlist]mayMatch{}}
++	for k := range cfg.Keywords {
++		if strings.ContainsAny(k, "{}") {
++			return nil
++		}
++		p.keywords = append(p.keywords, k)
++	}
++	sort.Strings(p.keywords)
++	for i, k := range p.keywords {
++		p.kwIndex[k] = i
++	}
++	p.kwWords = (len(p.keywords) + 63) / 64
++	p.trie = ahocorasick.NewTrieBuilder().AddStrings(p.keywords).Build()
++	for _, a := range cfg.Allowlists {
++		if a.RegexTarget == "line" && canAllow(a) {
++			p.globalLine = append(p.globalLine, a)
++		}
++	}
++
++	ids := make([]string, 0, len(cfg.Rules))
++	for id := range cfg.Rules {
++		ids = append(ids, id)
++	}
++	sort.Strings(ids)
++	fp := sha256.New()
++	fmt.Fprintf(fp, "%v\x00", base.IgnoreGitleaksAllow)
++	for _, a := range cfg.Allowlists {
++		hashAllowlist(fp, a)
++	}
++	var ubits, wbits uint
++	for _, id := range ids {
++		r := cfg.Rules[id]
++		if len(r.RequiredRules) > 0 {
++			return nil // composite rules need their auxiliary rules in one scan
++		}
++		fmt.Fprintf(fp, "%q %v %v %d %v %v %v\x00", id, r.Regex, r.Path, r.SecretGroup, r.Entropy, r.Keywords, r.SkipReport)
++		for _, a := range r.Allowlists {
++			hashAllowlist(fp, a)
++		}
++		if r.SkipReport || r.Regex == nil || r.Path != nil && !r.Path.MatchString("") {
++			continue // never reports on a text without a file path
++		}
++		pr := planRule{id: id, rule: r, generic: strings.Contains(strings.ToLower(id), "generic")}
++		for _, k := range r.Keywords {
++			if i, ok := p.kwIndex[strings.ToLower(k)]; ok {
++				pr.keywords = append(pr.keywords, i)
++			} else {
++				pr.keywords = append(pr.keywords, -1) // gitleaks can never see it
++			}
++		}
++		re, errParse := syntax.Parse(r.Regex.String(), syntax.Perl)
++		if errParse == nil && r.Path == nil && localRegex(re) {
++			pr.kind = kindLocal
++			for _, a := range r.Allowlists {
++				if a.RegexTarget == "line" && canAllow(a) {
++					pr.lineLists = append(pr.lineLists, a)
++				}
++			}
++			if len(r.Keywords) > 0 && !mustHaveKeyword(re, lowerSet(r.Keywords)) {
++				if ubits == 64 {
++					pr.kind = kindWhole
++				} else {
++					pr.ubit = 1 << ubits
++					ubits++
++				}
++			}
++		} else {
++			pr.kind = kindWhole
++		}
++		if pr.kind == kindWhole {
++			if wbits == 64 {
++				return nil
++			}
++			pr.ubit, pr.lineLists = 0, nil
++			pr.wbit = 1 << wbits
++			wbits++
++			pr.may = p.mayMatchOf([]string{r.Regex.String()}, false)
++		}
++		for _, a := range r.Allowlists {
++			p.registerList(a)
++		}
++		p.byID[id] = len(p.rules)
++		p.rules = append(p.rules, pr)
++	}
++	for _, a := range cfg.Allowlists {
++		p.registerList(a)
++	}
++	copy(p.fingerprint[:], fp.Sum(nil))
++	return p
++}
++
++func (p *scanPlan) registerList(a *config.Allowlist) {
++	if a.RegexTarget != "line" || !canAllow(a) {
++		return
++	}
++	if _, ok := p.listMay[a]; ok {
++		return
++	}
++	res := make([]string, len(a.Regexes))
++	for i, re := range a.Regexes {
++		res[i] = re.String()
++	}
++	if len(res) == 0 {
++		p.listMay[a] = nil
++		return
++	}
++	p.listMay[a] = p.mayMatchOf(res, true)
++}
++
++// hashAllowlist writes a's checks to w in a stable order (gitleaks stores
++// stop words and commits in map order).
++func hashAllowlist(w io.Writer, a *config.Allowlist) {
++	sorted := func(in []string) []string {
++		out := append([]string(nil), in...)
++		sort.Strings(out)
++		return out
++	}
++	fmt.Fprintf(w, "%d %q %v %v %q %q\x00", a.MatchCondition, a.RegexTarget, a.Regexes, a.Paths, sorted(a.StopWords), sorted(a.Commits))
++}
++
++// canAllow reports whether a line allowlist can ever allow a finding in text
++// without a commit or file path (gitleaks ANDs those checks).
++func canAllow(a *config.Allowlist) bool {
++	return !(a.MatchCondition == config.AllowlistMatchAnd && (len(a.Commits) > 0 || len(a.Paths) > 0))
++}
++
++// scanner finds pattern matches in a row, reusing the findings of pieces it
++// has seen before. Its cache is keyed by the plan's fingerprint, and the
++// scanner owns both, so findings can never outlive the rules that made them.
++type scanner struct {
++	base  *detect.Detector
++	plan  *scanPlan // nil: every row is scanned whole
++	cache *pieceCache
++
++	detMu sync.Mutex
++	dets  map[detKey]*detect.Detector
++
++	// fallbacks counts rows scanned whole because an invariant failed.
++	fallbacks uint64
++}
++
++func newScanner(base *detect.Detector) *scanner {
++	return &scanner{base: base, plan: newPlan(base), cache: newPieceCache(pieceCacheBytes), dets: map[detKey]*detect.Detector{}}
++}
++
++// fullScan is the reference: one gitleaks scan of the whole row.
++func (s *scanner) fullScan(joined string) []finding {
++	return toFindings(s.base.DetectString(joined))
++}
++
++func toFindings(fs []report.Finding) []finding {
++	out := make([]finding, 0, len(fs))
++	for _, f := range fs {
++		out = append(out, finding{rule: f.RuleID, secret: f.Secret, identifier: isIdentifierMatch(f.Match)})
++	}
++	return out
++}
++
++// detKey names a local-rule detector: generic rules or the others, plus
++// which unprovable rules it includes.
++type detKey struct {
++	generic bool
++	mask    uint64
++}
++
++// detector returns the detector for k, building it once. Generic and
++// specific rules never share a detector, so gitleaks' generic de-duplication
++// never runs inside one and can be applied to the whole row instead. Line
++// checks are left out too and applied against the row (see scanPieces).
++func (s *scanner) detector(k detKey) *detect.Detector {
++	s.detMu.Lock()
++	defer s.detMu.Unlock()
++	if d, ok := s.dets[k]; ok {
++		return d
++	}
++	p := s.plan
++	cfg := p.cfg
++	cfg.Rules = map[string]config.Rule{}
++	cfg.Allowlists = withoutLine(p.cfg.Allowlists)
++	for _, pr := range p.rules {
++		if pr.kind != kindLocal || pr.generic != k.generic || pr.ubit != 0 && pr.ubit&k.mask == 0 {
++			continue
++		}
++		r := pr.rule
++		if pr.ubit != 0 {
++			r.Keywords = nil // unprovable: run on every piece
++		}
++		r.Allowlists = withoutLine(r.Allowlists)
++		cfg.Rules[pr.id] = r
++	}
++	d := detect.NewDetector(cfg)
++	d.IgnoreGitleaksAllow = true
++	if len(s.dets) >= 64 {
++		s.dets = map[detKey]*detect.Detector{}
++	}
++	s.dets[k] = d
++	return d
++}
++
++func withoutLine(lists []*config.Allowlist) []*config.Allowlist {
++	var out []*config.Allowlist
++	for _, a := range lists {
++		if a.RegexTarget != "line" {
++			out = append(out, a)
++		}
++	}
++	return out
++}
++
++// rawFinding is a match of a local rule, positioned relative to the text it
++// was found in (a piece, or the text between pieces).
++type rawFinding struct {
++	rule       int // index into plan.rules
++	start, end int
++	secret     string
++	identifier bool
++}
++
++// pieceEntry is what the cache holds for one piece.
++type pieceEntry struct {
++	findings []rawFinding
++	keywords []uint64 // keyword set of the piece
++	// unprovable is the set of unprovable rules findings covers; provable
++	// local rules are always covered.
++	unprovable uint64
++	factors    uint64 // plan factors that match in the piece
++}
++
++func (e *pieceEntry) cost() int {
++	c := entryOverhead + 8*len(e.keywords)
++	for _, f := range e.findings {
++		c += 48 + len(f.secret)
++	}
++	return c
++}
++
++type pieceKey [32]byte
++
++// pieceCache is an LRU of pieceEntry bounded by maxBytes. It is safe for
++// concurrent use; entries are immutable once stored.
++type pieceCache struct {
++	mu       sync.Mutex
++	maxBytes int
++	bytes    int
++	ll       *list.List // front = most recent; values are *cacheItem
++	items    map[pieceKey]*list.Element
++	hits     uint64
++	misses   uint64
++}
++
++type cacheItem struct {
++	key   pieceKey
++	entry *pieceEntry
++	cost  int
++}
++
++func newPieceCache(maxBytes int) *pieceCache {
++	return &pieceCache{maxBytes: maxBytes, ll: list.New(), items: map[pieceKey]*list.Element{}}
++}
++
++func (c *pieceCache) get(k pieceKey) *pieceEntry {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if el, ok := c.items[k]; ok {
++		c.hits++
++		c.ll.MoveToFront(el)
++		return el.Value.(*cacheItem).entry
++	}
++	c.misses++
++	return nil
++}
++
++// put stores e under k, evicting the least recently used entries to stay
++// within maxBytes. An entry larger than an eighth of the budget is not kept.
++func (c *pieceCache) put(k pieceKey, e *pieceEntry) {
++	cost := e.cost()
++	if cost > c.maxBytes/8 {
++		return
++	}
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if el, ok := c.items[k]; ok {
++		it := el.Value.(*cacheItem)
++		c.bytes += cost - it.cost
++		it.entry, it.cost = e, cost
++		c.ll.MoveToFront(el)
++	} else {
++		c.items[k] = c.ll.PushFront(&cacheItem{key: k, entry: e, cost: cost})
++		c.bytes += cost
++	}
++	for c.bytes > c.maxBytes {
++		el := c.ll.Back()
++		it := el.Value.(*cacheItem)
++		c.ll.Remove(el)
++		delete(c.items, it.key)
++		c.bytes -= it.cost
++	}
++}
++
++// counts returns cache hits and misses so far.
++func (c *pieceCache) counts() (hits, misses uint64) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.hits, c.misses
++}
++
++// stats returns the entry count and accounted bytes.
++func (c *pieceCache) stats() (entries, bytes int) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return len(c.items), c.bytes
++}
++
++// span is a half-open byte range.
++type span struct{ start, end int }
++
++// splitPieces returns the cacheable elements of the top-level arrays of a
++// JSON object, in order. The parse is lenient and only proposes candidates:
++// each one is kept only if it meets the locality conditions in the package
++// comment, which is all correctness relies on.
++func splitPieces(body string) []span {
++	i := 0
++	for i < len(body) && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n') {
++		i++
++	}
++	if i == len(body) || body[i] != '{' {
++		return nil
++	}
++	var out []span
++	depth, elem := 0, -1
++	inArray, inString, escaped := false, false, false
++	for ; i < len(body); i++ {
++		c := body[i]
++		if inString {
++			switch {
++			case escaped:
++				escaped = false
++			case c == '\\':
++				escaped = true
++			case c == '"':
++				inString = false
++			}
++			continue
++		}
++		switch c {
++		case '"':
++			inString = true
++		case '{', '[':
++			if depth == 2 && inArray && c == '{' {
++				elem = i
++			}
++			if depth == 1 && c == '[' {
++				inArray = true
++			}
++			depth++
++		case '}', ']':
++			depth--
++			if depth == 2 && inArray && c == '}' && elem >= 0 {
++				if sp := (span{elem, i + 1}); eligible(body, sp) {
++					out = append(out, sp)
++				}
++				elem = -1
++			}
++			if depth == 1 && c == ']' {
++				inArray = false
++			}
++			if depth <= 0 {
++				return out
++			}
++		}
++	}
++	return out
++}
++
++// eligible checks the locality conditions for a piece of body.
++func eligible(body string, sp span) bool {
++	if sp.start < 1 || sp.end >= len(body) || sp.end-sp.start < minPiece {
++		return false
++	}
++	if body[sp.start] != '{' || body[sp.end-1] != '}' {
++		return false
++	}
++	if !strings.ContainsRune("[, ", rune(body[sp.start-1])) || !strings.ContainsRune(",]", rune(body[sp.end])) {
++		return false
++	}
++	return strings.IndexByte(body[sp.start:sp.end], '\n') < 0
++}
++
++// bytesOf views s as bytes without copying; callers only read it.
++func bytesOf(s string) []byte { return unsafe.Slice(unsafe.StringData(s), len(s)) }
++
++// key is the cache key of a piece: the plan fingerprint and the piece bytes.
++func (p *scanPlan) key(piece string) pieceKey {
++	h := sha256.New()
++	h.Write(p.fingerprint[:])
++	var n [8]byte
++	binary.LittleEndian.PutUint64(n[:], uint64(len(piece)))
++	h.Write(n[:])
++	h.Write(bytesOf(piece))
++	var k pieceKey
++	copy(k[:], h.Sum(nil))
++	return k
++}
++
++// keywordSet returns the keywords gitleaks' prefilter finds in text.
++func (p *scanPlan) keywordSet(text string) []uint64 {
++	set := make([]uint64, p.kwWords)
++	p.trie.Walk(bytesOf(strings.ToLower(text)), func(_, _, pattern int64) bool {
++		set[pattern/64] |= 1 << (pattern % 64)
++		return true
++	})
++	return set
++}
++
++// enabled reports, per rule, whether gitleaks would run it on a text with
++// keyword set kw.
++func (p *scanPlan) enabled(kw []uint64) []bool {
++	out := make([]bool, len(p.rules))
++	for i, pr := range p.rules {
++		out[i] = len(pr.keywords) == 0
++		for _, k := range pr.keywords {
++			if k >= 0 && kw[k/64]&(1<<(k%64)) != 0 {
++				out[i] = true
++				break
++			}
++		}
++	}
++	return out
++}
++
++// rowFinding is a finding positioned in the joined row, before the row-level
++// checks are applied.
++type rowFinding struct {
++	rule       string
++	generic    bool
++	secret     string
++	identifier bool
++	startLine  int
++}
++
++// scan returns the pattern findings of a row: those of one gitleaks scan of
++// strings.Join(texts, "\n"), computed piecewise when texts[0] is a JSON
++// object with cacheable pieces.
++func (s *scanner) scan(texts []string) []finding {
++	joined := strings.Join(texts, "\n")
++	if s.plan == nil || len(texts) == 0 {
++		return s.fullScan(joined)
++	}
++	pieces := splitPieces(texts[0])
++	if len(pieces) == 0 {
++		return s.fullScan(joined)
++	}
++	out, ok := s.scanPieces(joined, pieces)
++	if !ok {
++		atomic.AddUint64(&s.fallbacks, 1)
++		return s.fullScan(joined)
++	}
++	return out
++}
++
++func (s *scanner) scanPieces(joined string, pieces []span) ([]finding, bool) {
++	p := s.plan
++
++	// Cached entries, and the row's keyword set.
++	keys := make([]pieceKey, len(pieces))
++	entries := make([]*pieceEntry, len(pieces))
++	fresh := map[pieceKey][]uint64{} // keyword sets of pieces not cached
++	rowKW := make([]uint64, p.kwWords)
++	for i, sp := range pieces {
++		keys[i] = p.key(joined[sp.start:sp.end])
++		kw := []uint64(nil)
++		if entries[i] = s.cache.get(keys[i]); entries[i] != nil {
++			kw = entries[i].keywords
++		} else if kw = fresh[keys[i]]; kw == nil {
++			kw = p.keywordSet(joined[sp.start:sp.end])
++			fresh[keys[i]] = kw
++		}
++		for w := range rowKW {
++			rowKW[w] |= kw[w]
++		}
++	}
++	gaps := newGapText(joined, pieces)
++	for w, v := range p.keywordSet(gaps.text) {
++		rowKW[w] |= v
++	}
++	enabled := p.enabled(rowKW)
++	var umask, wmask uint64
++	for i, pr := range p.rules {
++		if enabled[i] {
++			umask |= pr.ubit
++			wmask |= pr.wbit
++		}
++	}
++
++	// Scan new pieces, and cached ones missing an unprovable rule this row
++	// enables, grouped by the unprovable set each needs.
++	groups := map[uint64][]int{}
++	scheduled := map[pieceKey]bool{}
++	for i, e := range entries {
++		need := umask
++		if e != nil {
++			if e.unprovable&umask == umask {
++				continue
++			}
++			need |= e.unprovable
++		}
++		if !scheduled[keys[i]] {
++			scheduled[keys[i]] = true
++			groups[need] = append(groups[need], i)
++		}
++	}
++	scanned := map[pieceKey]*pieceEntry{}
++	for mask, idx := range groups {
++		if !s.scanBatch(joined, pieces, idx, mask, keys, entries, fresh, scanned) {
++			return nil, false
++		}
++	}
++	for i := range entries {
++		if e, ok := scanned[keys[i]]; ok {
++			entries[i] = e
++		}
++	}
++
++	// Local findings, positioned in the row.
++	type local struct {
++		rawFinding
++		abs int // start in joined
++	}
++	var locals []local
++	for i, e := range entries {
++		for _, f := range e.findings {
++			if enabled[f.rule] {
++				locals = append(locals, local{f, pieces[i].start + f.start})
++			}
++		}
++	}
++	gapFindings, ok := s.scanGaps(gaps, umask)
++	if !ok {
++		return nil, false
++	}
++	for _, f := range gapFindings {
++		if enabled[f.rule] {
++			locals = append(locals, local{f, f.start})
++		}
++	}
++
++	// Which factors the row contains, for the checks that scan whole lines.
++	rc := &rowCtx{plan: p, joined: joined, memo: map[lineCheck]bool{}}
++	for _, e := range entries {
++		rc.factors |= e.factors
++	}
++	for fi, f := range p.factors {
++		if f.MatchString(gaps.text) {
++			rc.factors |= 1 << fi
++		}
++	}
++
++	// Row-level checks gitleaks applies to the line of each finding.
++	nl := newlines(joined)
++	rows := make([]rowFinding, 0, len(locals))
++	allowMemo := map[[2]int]bool{}
++	for _, f := range locals {
++		pr := &p.rules[f.rule]
++		startLine, sli, eli := lineOf(joined, nl, f.abs, f.abs+f.end-f.start)
++		if p.checkAllow {
++			k := [2]int{sli, eli}
++			hit, seen := allowMemo[k]
++			if !seen {
++				hit = strings.Contains(joined[sli:eli], gitleaksAllow)
++				allowMemo[k] = hit
++			}
++			if hit {
++				continue
++			}
++		}
++		if rc.allowed(p.globalLine, f.secret, "", sli, eli) || rc.allowed(pr.lineLists, f.secret, "", sli, eli) {
++			continue
++		}
++		rows = append(rows, rowFinding{rule: pr.id, generic: pr.generic, secret: f.secret, identifier: f.identifier, startLine: startLine})
++	}
++
++	// Rules that may span pieces run over the whole row when gitleaks would
++	// run them and the row holds the factors a match needs.
++	for i := range p.rules {
++		if pr := &p.rules[i]; pr.wbit&wmask != 0 && pr.may.possible(rc.factors) {
++			rows = append(rows, s.wholeRule(pr, rc, nl)...)
++		}
++	}
++	return dedupeGeneric(rows), true
++}
++
++// dedupeGeneric applies gitleaks' generic-rule filter to the whole row: a
++// generic finding is dropped when a specific rule found a secret containing
++// it on the same line.
++func dedupeGeneric(rows []rowFinding) []finding {
++	specific := map[int][]int{}
++	for i, f := range rows {
++		if !f.generic {
++			specific[f.startLine] = append(specific[f.startLine], i)
++		}
++	}
++	out := make([]finding, 0, len(rows))
++	for _, f := range rows {
++		if f.generic {
++			drop := false
++			for _, j := range specific[f.startLine] {
++				if g := rows[j]; g.rule != f.rule && strings.Contains(g.secret, f.secret) {
++					drop = true
++					break
++				}
++			}
++			if drop {
++				continue
++			}
++		}
++		out = append(out, finding{rule: f.rule, secret: f.secret, identifier: f.identifier})
++	}
++	return out
++}
++
++// scanBatch scans the pieces idx with the local rules plus the unprovable
++// rules in mask, and records an entry for each. Pieces are joined with ","
++// so a batch has no newlines and a column is a byte offset.
++func (s *scanner) scanBatch(joined string, pieces []span, idx []int, mask uint64, keys []pieceKey,
++	entries []*pieceEntry, fresh map[pieceKey][]uint64, scanned map[pieceKey]*pieceEntry) bool {
++	var b strings.Builder
++	starts := make([]int, len(idx))
++	b.WriteByte(',')
++	for j, i := range idx {
++		starts[j] = b.Len()
++		b.WriteString(joined[pieces[i].start:pieces[i].end])
++		b.WriteByte(',')
++	}
++	batch := b.String()
++	found := make([][]rawFinding, len(idx))
++	for _, generic := range []bool{false, true} {
++		d := s.detector(detKey{generic: generic, mask: mask})
++		if len(d.Config.Rules) == 0 {
++			continue
++		}
++		for _, f := range d.DetectString(batch) {
++			if len(f.Secret) < 8 {
++				continue
++			}
++			start := f.StartColumn - 1
++			end := start + len(f.Match)
++			j := sort.Search(len(starts), func(j int) bool { return starts[j] > start }) - 1
++			if f.StartLine != 0 || j < 0 || end > starts[j]+pieces[idx[j]].end-pieces[idx[j]].start {
++				return false
++			}
++			found[j] = append(found[j], rawFinding{rule: s.plan.byID[f.RuleID], start: start - starts[j], end: end - starts[j],
++				secret: strings.Clone(f.Secret), identifier: isIdentifierMatch(f.Match)})
++		}
++	}
++	factorBits := make([]uint64, len(idx))
++	for fi, f := range s.plan.factors {
++		for _, m := range f.FindAllStringIndex(batch, -1) {
++			j := sort.Search(len(starts), func(j int) bool { return starts[j] > m[0] }) - 1
++			if j < 0 || m[1] > starts[j]+pieces[idx[j]].end-pieces[idx[j]].start {
++				return false // a factor is local: it cannot touch a separator
++			}
++			factorBits[j] |= 1 << fi
++		}
++	}
++	for j, i := range idx {
++		kw := fresh[keys[i]]
++		if entries[i] != nil {
++			kw = entries[i].keywords
++		}
++		e := &pieceEntry{findings: found[j], keywords: kw, unprovable: mask, factors: factorBits[j]}
++		scanned[keys[i]] = e
++		s.cache.put(keys[i], e)
++	}
++	return true
++}
++
++// gapText is the text between pieces, each run keeping its neighbouring
++// braces ("}" before, "{" after) so matches see the same context as in the
++// row. Runs are concatenated in order.
++type gapText struct {
++	text  string
++	runs  []gapRun
++	lines []int // newline offsets in text
++}
++
++type gapRun struct {
++	at, start, end int // offset in text; [start, end) in joined
++}
++
++func newGapText(joined string, pieces []span) gapText {
++	var b strings.Builder
++	var g gapText
++	prev := 0
++	for k := 0; k <= len(pieces); k++ {
++		end := len(joined)
++		if k < len(pieces) {
++			end = pieces[k].start
++		}
++		if k > 0 {
++			b.WriteByte('}')
++		}
++		g.runs = append(g.runs, gapRun{at: b.Len(), start: prev, end: end})
++		b.WriteString(joined[prev:end])
++		if k < len(pieces) {
++			b.WriteByte('{')
++			prev = pieces[k].end
++		}
++	}
++	g.text = b.String()
++	g.lines = newlines(g.text)
++	return g
++}
++
++// scanGaps scans the text between pieces with the local rules plus the
++// unprovable rules in mask. Findings are positioned in joined.
++func (s *scanner) scanGaps(g gapText, mask uint64) ([]rawFinding, bool) {
++	var out []rawFinding
++	for _, generic := range []bool{false, true} {
++		d := s.detector(detKey{generic: generic, mask: mask})
++		if len(d.Config.Rules) == 0 {
++			continue
++		}
++		for _, f := range d.DetectString(g.text) {
++			if len(f.Secret) < 8 {
++				continue
++			}
++			if f.StartLine < 0 || f.StartLine > len(g.lines) {
++				return nil, false
++			}
++			start := f.StartColumn - 1
++			if f.StartLine > 0 {
++				start += g.lines[f.StartLine-1]
++			}
++			end := start + len(f.Match)
++			k := sort.Search(len(g.runs), func(k int) bool { return g.runs[k].at > start }) - 1
++			if k < 0 || end > g.runs[k].at+g.runs[k].end-g.runs[k].start {
++				return nil, false
++			}
++			abs := g.runs[k].start + start - g.runs[k].at
++			out = append(out, rawFinding{rule: s.plan.byID[f.RuleID], start: abs, end: abs + len(f.Match),
++				secret: f.Secret, identifier: isIdentifierMatch(f.Match)})
++		}
++	}
++	return out, true
++}
++
++func newlines(s string) []int {
++	var out []int
++	for i := 0; ; {
++		j := strings.IndexByte(s[i:], '\n')
++		if j < 0 {
++			return out
++		}
++		out = append(out, i+j)
++		i += j + 1
++	}
++}
++
++// lineOf mirrors gitleaks' location() for a match [start, end) of raw: the
++// finding's StartLine and the bounds of its Line.
++func lineOf(raw string, nl []int, start, end int) (startLine, sli, eli int) {
++	if len(nl) == 0 {
++		nl = []int{len(raw)} // gitleaks' virtual newline
++	}
++	if k := sort.SearchInts(nl, start+1); k < len(nl) {
++		startLine, eli = k, nl[k]
++		if k > 0 {
++			sli = nl[k-1]
++		}
++		if k2 := sort.SearchInts(nl, end); k2 >= k && k2 < len(nl) && (k2 > 0 || end > 0) {
++			eli = nl[k2]
++		}
++	} else {
++		startLine = len(nl)
++		for eli = end; eli < len(raw) && raw[eli] != '\n' && raw[eli] != '\r'; eli++ {
++		}
++	}
++	if end > eli {
++		eli = end
++	}
++	return startLine, sli, eli
++}
++
++type lineCheck struct {
++	list     *config.Allowlist
++	sli, eli int
++}
++
++// rowCtx is what the row-level checks share for one row.
++type rowCtx struct {
++	plan    *scanPlan
++	joined  string
++	memo    map[lineCheck]bool
++	factors uint64
++}
++
++// allowed mirrors gitleaks' checkFindingAllowed in text without a commit or
++// file path. The line is joined[sli:eli]; line regexes run only when the row
++// holds their factors, and their results are memoized per line.
++func (rc *rowCtx) allowed(lists []*config.Allowlist, secret, match string, sli, eli int) bool {
++	for _, a := range lists {
++		var regexAllowed bool
++		switch a.RegexTarget {
++		case "line":
++			k := lineCheck{a, sli, eli}
++			seen := false
++			if regexAllowed, seen = rc.memo[k]; !seen {
++				may, known := rc.plan.listMay[a]
++				regexAllowed = (!known || may.possible(rc.factors)) && a.RegexAllowed(rc.joined[sli:eli])
++				rc.memo[k] = regexAllowed
++			}
++		case "match":
++			regexAllowed = a.RegexAllowed(match)
++		default:
++			regexAllowed = a.RegexAllowed(secret)
++		}
++		stop, _ := a.ContainsStopWord(secret)
++		ok := regexAllowed || stop
++		if a.MatchCondition == config.AllowlistMatchAnd {
++			// An empty commit or path never matches.
++			ok = len(a.Commits) == 0 && len(a.Paths) == 0 &&
++				(len(a.Regexes) == 0 || regexAllowed) && (len(a.StopWords) == 0 || stop)
++		}
++		if ok {
++			return true
++		}
++	}
++	return false
++}
++
++// wholeRule mirrors gitleaks' detectRule for one rule over the whole row
++// (no path, decoding or required rules: newPlan ensures that), so the row is
++// scanned once by the rule's regex and not lowercased and prefiltered again.
++func (s *scanner) wholeRule(pr *planRule, rc *rowCtx, nl []int) []rowFinding {
++	r, joined := pr.rule, rc.joined
++	var out []rowFinding
++	for _, m := range r.Regex.FindAllStringIndex(joined, -1) {
++		match := strings.Trim(joined[m[0]:m[1]], "\n")
++		startLine, sli, eli := lineOf(joined, nl, m[0], m[0]+len(match))
++		if s.plan.checkAllow && strings.Contains(joined[sli:eli], gitleaksAllow) {
++			continue
++		}
++		secret := match
++		if groups := r.Regex.FindStringSubmatch(match); len(groups) >= 2 {
++			if r.SecretGroup > 0 {
++				if len(groups) <= r.SecretGroup {
++					continue
++				}
++				secret = groups[r.SecretGroup]
++			} else {
++				for _, g := range groups[1:] {
++					if g != "" {
++						secret = g
++						break
++					}
++				}
++			}
++		}
++		if r.Entropy != 0 && entropy(secret) <= r.Entropy {
++			continue
++		}
++		if rc.allowed(s.plan.cfg.Allowlists, secret, match, sli, eli) || rc.allowed(r.Allowlists, secret, match, sli, eli) {
++			continue
++		}
++		if len(secret) >= 8 {
++			out = append(out, rowFinding{rule: pr.id, generic: pr.generic, secret: secret, identifier: isIdentifierMatch(match), startLine: startLine})
++		}
++	}
++	return out
++}
++
++// entropy is gitleaks' shannonEntropy, summed in a fixed order.
++func entropy(data string) float64 {
++	if data == "" {
++		return 0
++	}
++	counts := map[rune]int{}
++	for _, c := range data {
++		counts[c]++
++	}
++	runes := make([]rune, 0, len(counts))
++	for c := range counts {
++		runes = append(runes, c)
++	}
++	sort.Slice(runes, func(i, j int) bool { return runes[i] < runes[j] })
++	inv, e := 1.0/float64(len(data)), 0.0
++	for _, c := range runes {
++		freq := float64(counts[c]) * inv
++		e -= freq * math.Log2(freq)
++	}
++	return e
++}
+diff --git a/plugins/clickhouse-sink/redact/scan_bench_test.go b/plugins/clickhouse-sink/redact/scan_bench_test.go
+new file mode 100644
+index 0000000..24858a6
+--- /dev/null
++++ b/plugins/clickhouse-sink/redact/scan_bench_test.go
+@@ -0,0 +1,154 @@
++package redact
++
++import (
++	"fmt"
++	"math/rand"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// benchRedactor returns a redactor with n known secrets (alternating 100-char
++// access tokens and 1200-char id tokens, like OAuth auth files); whole
++// selects the reference path that scans every row whole.
++func benchRedactor(b *testing.B, n int, whole bool) *Redactor {
++	b.Helper()
++	dir := b.TempDir()
++	rng := rand.New(rand.NewSource(int64(n)))
++	var sb strings.Builder
++	for i := 0; i < n; i++ {
++		l := 100
++		if i%2 == 1 {
++			l = 1200
++		}
++		fmt.Fprintf(&sb, "S%d=%s\n", i, randStr(rng, l, alnum))
++	}
++	if err := os.WriteFile(filepath.Join(dir, "s.env"), []byte(sb.String()), 0o600); err != nil {
++		b.Fatal(err)
++	}
++	r, err := New()
++	if err != nil {
++		b.Fatal(err)
++	}
++	r.Configure([]string{dir}, nil)
++	if whole {
++		r.scan.plan = nil
++	}
++	return r
++}
++
++// session is a conversation grown to about size bytes of request body.
++type session struct {
++	c       *conversation
++	rng     *rand.Rand
++	src     []string
++	secrets []string
++}
++
++func newSession(size int) *session {
++	s := &session{rng: rand.New(rand.NewSource(42)), src: sourceText(size + 4<<20)}
++	s.secrets = plants(s.rng)
++	s.c = newConversation(s.rng, s.secrets)
++	for len(s.c.body()) < size {
++		s.next(24 << 10)
++	}
++	return s
++}
++
++// next appends one exchange with a tool result of about n bytes and returns
++// the row: request body, response body, metadata and 300 stream chunks.
++func (s *session) next(n int) []string {
++	text := s.src[s.rng.Intn(len(s.src))]
++	for len(text) < n {
++		text += s.src[s.rng.Intn(len(s.src))]
++	}
++	row := s.c.turn(s.rng, []string{text[:n]}, s.secrets, "")
++	for len(row) < 4+300 {
++		row = append(row, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"more words \"}}\n\n")
++	}
++	return row
++}
++
++// redactRow is the collector's per-row work: one replacer, applied to every
++// text, then the split-secret pass over the chunks.
++func redactRow(r *Redactor, row []string) {
++	rep := r.NewReplacer(row)
++	res := NewResult()
++	out := make([]string, len(row))
++	for i, s := range row {
++		out[i] = rep.Apply(s, res)
++	}
++	r.RedactSplitSecrets(out[4:], res)
++}
++
++// BenchmarkRow measures one row of a long session after the previous turn
++// was seen (warm) or with nothing cached (cold), for the whole-row path
++// ("before") and the cached one ("after").
++func BenchmarkRow(b *testing.B) {
++	for _, tc := range []struct {
++		name    string
++		size    int
++		secrets int
++	}{
++		{"2MB/secrets=1", 2 << 20, 1},
++		{"2MB/secrets=50", 2 << 20, 50},
++		{"2MB/secrets=500", 2 << 20, 500},
++		{"2MB/secrets=5000", 2 << 20, 5000},
++		{"8MB/secrets=1", 8 << 20, 1},
++	} {
++		if testing.Short() && tc.size > 2<<20 {
++			continue
++		}
++		for _, path := range []string{"before", "after"} {
++			b.Run(tc.name+"/warm/"+path, func(b *testing.B) {
++				r := benchRedactor(b, tc.secrets, path == "before")
++				s := newSession(tc.size)
++				redactRow(r, s.next(24<<10)) // the previous turn
++				rows := make([][]string, b.N)
++				for i := range rows {
++					rows[i] = s.next(24 << 10)
++				}
++				b.SetBytes(int64(len(rows[0][0])))
++				b.ResetTimer()
++				for i := 0; i < b.N; i++ {
++					redactRow(r, rows[i])
++				}
++			})
++			b.Run(tc.name+"/cold/"+path, func(b *testing.B) {
++				s := newSession(tc.size)
++				row := s.next(24 << 10)
++				b.SetBytes(int64(len(row[0])))
++				for i := 0; i < b.N; i++ {
++					b.StopTimer()
++					r := benchRedactor(b, tc.secrets, path == "before")
++					b.StartTimer()
++					redactRow(r, row)
++				}
++			})
++		}
++	}
++}
++
++// BenchmarkRowAllNew: every message changes on every turn, so nothing is
++// ever reused (the worst case for the cache).
++func BenchmarkRowAllNew(b *testing.B) {
++	for _, path := range []string{"before", "after"} {
++		b.Run("2MB/"+path, func(b *testing.B) {
++			r := benchRedactor(b, 1, path == "before")
++			s := newSession(2 << 20)
++			base := s.next(24 << 10)
++			rows := make([][]string, b.N)
++			for i := range rows {
++				row := append([]string(nil), base...)
++				row[0] = strings.ReplaceAll(base[0], `{"role":"`, fmt.Sprintf(`{"n":%d,"role":"`, i))
++				rows[i] = row
++			}
++			b.SetBytes(int64(len(base[0])))
++			b.ResetTimer()
++			for i := 0; i < b.N; i++ {
++				redactRow(r, rows[i])
++			}
++		})
++	}
++}
+diff --git a/plugins/clickhouse-sink/redact/scan_change_test.go b/plugins/clickhouse-sink/redact/scan_change_test.go
+new file mode 100644
+index 0000000..716f3f0
+--- /dev/null
++++ b/plugins/clickhouse-sink/redact/scan_change_test.go
+@@ -0,0 +1,287 @@
++package redact
++
++import (
++	"fmt"
++	"math/rand"
++	"os"
++	"path/filepath"
++	"regexp/syntax"
++	"sort"
++	"strings"
++	"testing"
++
++	"github.com/zricethezav/gitleaks/v8/config"
++	"github.com/zricethezav/gitleaks/v8/detect"
++	gregexp "github.com/zricethezav/gitleaks/v8/regexp"
++)
++
++// withRules returns a pair whose rules are the defaults changed by edit. Its
++// cached side starts with warm's cache, as if the rules had changed under a
++// running collector.
++func withRules(t *testing.T, warm pair, edit func(*config.Config)) pair {
++	t.Helper()
++	p := newPair(t)
++	for _, r := range []*Redactor{p.cached, p.full} {
++		cfg := r.detector.Config
++		cfg.Rules = maps(cfg.Rules)
++		cfg.Keywords = maps(cfg.Keywords)
++		cfg.Allowlists = append([]*config.Allowlist(nil), cfg.Allowlists...)
++		edit(&cfg)
++		r.detector = detect.NewDetector(cfg)
++		r.scan = newScanner(r.detector)
++	}
++	p.full.scan.plan = nil
++	if p.cached.scan.plan == nil {
++		t.Fatal("changed rules are not cacheable")
++	}
++	p.cached.scan.cache = warm.cached.scan.cache
++	return p
++}
++
++func allowlist(t *testing.T, a config.Allowlist) *config.Allowlist {
++	t.Helper()
++	if err := a.Validate(); err != nil {
++		t.Fatal(err)
++	}
++	return &a
++}
++
++// TestScanParityAfterRulesChange changes one part of the rules at a time and
++// redacts a conversation whose pieces are already cached under the old rules.
++// The output must be that of a whole-row scan under the new rules.
++func TestScanParityAfterRulesChange(t *testing.T) {
++	const custom = "zqx-0123456789abcdef"
++	rng := rand.New(rand.NewSource(21))
++	secrets := plants(rng)
++	src := sourceText(100 << 10)
++	c := newConversation(rng, secrets)
++	var old, texts []string
++	for i, s := range append(secrets, "zqxkey "+custom) {
++		old = texts
++		texts = c.turn(rng, src, secrets, "\n"+s+fmt.Sprintf("\nturn %d\n", i))
++	}
++	warm := newPair(t)
++	before := warm.check(t, "default rules", texts)
++
++	const generic, github = "generic-api-key", "github-pat"
++	rule := func(id string, edit func(*config.Rule)) func(*config.Config) {
++		return func(cfg *config.Config) {
++			r, ok := cfg.Rules[id]
++			if !ok {
++				t.Fatalf("no default rule %s", id)
++			}
++			edit(&r)
++			cfg.Rules[id] = r
++		}
++	}
++	for name, edit := range map[string]func(*config.Config){
++		"rule removed": func(cfg *config.Config) { delete(cfg.Rules, github) },
++		"rule added": func(cfg *config.Config) {
++			cfg.Rules["custom"] = config.Rule{RuleID: "custom", Regex: gregexp.MustCompile(`zqx-[0-9a-f]{16}`), Keywords: []string{"zqxkey"}}
++			cfg.Keywords["zqxkey"] = struct{}{}
++		},
++		"regex": rule(github, func(r *config.Rule) { r.Regex = gregexp.MustCompile(`ghp_[0-9a-zA-Z]{20}`) }),
++		"secret group": rule(generic, func(r *config.Rule) {
++			r.SecretGroup = 0
++			r.Regex = gregexp.MustCompile(`(auth)_token=([0-9A-Za-z]{40})`)
++		}),
++		"entropy":     rule(generic, func(r *config.Rule) { r.Entropy = 7.9 }),
++		"keywords":    rule(github, func(r *config.Rule) { r.Keywords = []string{"never-present"} }),
++		"skip report": rule(github, func(r *config.Rule) { r.SkipReport = true }),
++		"rule allowlist": rule(github, func(r *config.Rule) {
++			r.Allowlists = append(append([]*config.Allowlist(nil), r.Allowlists...), allowlist(t, config.Allowlist{StopWords: []string{"ghp_"}}))
++		}),
++		"rule line allowlist": rule(github, func(r *config.Rule) {
++			r.Allowlists = append(append([]*config.Allowlist(nil), r.Allowlists...),
++				allowlist(t, config.Allowlist{RegexTarget: "line", Regexes: []*gregexp.Regexp{gregexp.MustCompile(`turn 1\b`)}}))
++		}),
++		"global allowlist": func(cfg *config.Config) {
++			cfg.Allowlists = append(cfg.Allowlists, allowlist(t, config.Allowlist{Regexes: []*gregexp.Regexp{gregexp.MustCompile(`^AKIA`)}}))
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			p := withRules(t, warm, edit)
++			p.check(t, "older turn", old)
++			after := p.check(t, "last turn", texts)
++			if fmt.Sprint(after) == fmt.Sprint(before) {
++				t.Fatal("the change has no effect on this corpus, so the test proves nothing")
++			}
++			if p.cached.scan.fallbacks != 0 {
++				t.Fatal("fell back to a whole-row scan")
++			}
++		})
++	}
++	// The old rules still give the old result from the shared cache.
++	if again := warm.check(t, "default rules again", texts); fmt.Sprint(again) != fmt.Sprint(before) {
++		t.Fatal("the default rules' findings changed")
++	}
++}
++
++// TestScanParityAfterSecretsChange rotates a credential file and disables a
++// rule in the middle of a session. Messages already cached must be redacted
++// under the new settings too.
++func TestScanParityAfterSecretsChange(t *testing.T) {
++	const rotated = "plain words nobody would match" // no gitleaks rule finds it
++	p := newPair(t)
++	dir := t.TempDir()
++	path := filepath.Join(dir, "auth.json")
++	write := func(token string) {
++		if err := os.WriteFile(path, []byte(`{"access_token":"`+token+`"}`), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	write("first-token-0123456789")
++	configure := func(disabled ...string) {
++		p.cached.Configure([]string{dir}, disabled)
++		p.full.Configure([]string{dir}, disabled)
++	}
++	configure()
++
++	rng := rand.New(rand.NewSource(22))
++	secrets := plants(rng)
++	src := sourceText(50 << 10)
++	c := newConversation(rng, secrets)
++	c.turn(rng, src, secrets, "\nsaid early: "+rotated+"\n")
++	var texts []string
++	for i := 0; i < 5; i++ {
++		texts = c.turn(rng, src, secrets, "\n"+secrets[1]+"\n")
++	}
++	p.check(t, "before", texts)
++	if _, out, _, _ := redactAll(p.cached, texts); !strings.Contains(out[0], rotated) {
++		t.Fatal("the new token must be unknown before the rotation")
++	}
++
++	write(rotated)
++	recheck(p.cached)
++	recheck(p.full)
++	p.check(t, "after rotation", texts)
++	if _, out, _, _ := redactAll(p.cached, texts); strings.Contains(out[0], rotated) {
++		t.Fatal("a rotated token in an already cached message was not redacted")
++	}
++
++	marked := func(pairs map[string]string) bool {
++		for _, v := range pairs {
++			if m := markerRule.FindStringSubmatch(v); m != nil && m[1] == "github-pat" {
++				return true
++			}
++		}
++		return false
++	}
++	if !marked(p.check(t, "rule enabled", texts)) {
++		t.Fatal("github-pat should be found while enabled")
++	}
++	configure("github-pat")
++	if marked(p.check(t, "rule disabled", texts)) {
++		t.Fatal("github-pat was used while disabled")
++	}
++	configure()
++	if !marked(p.check(t, "rule enabled again", texts)) {
++		t.Fatal("github-pat should be found again")
++	}
++}
++
++// sample writes a random string matching re, assertions aside.
++func sample(rng *rand.Rand, re *syntax.Regexp, b *strings.Builder) {
++	repeat := func(lo, hi int) {
++		if hi < 0 || hi > lo+3 {
++			hi = lo + 3
++		}
++		for n := lo + rng.Intn(hi-lo+1); n > 0; n-- {
++			sample(rng, re.Sub[0], b)
++		}
++	}
++	switch re.Op {
++	case syntax.OpLiteral:
++		b.WriteString(string(re.Rune))
++	case syntax.OpCharClass:
++		// Letters and digits when the class has any: they carry the entropy
++		// the rules ask for and survive JSON encoding.
++		var good []rune
++		for r := rune(0x20); r < 0x7f; r++ {
++			for i := 0; i < len(re.Rune); i += 2 {
++				if r >= re.Rune[i] && r <= re.Rune[i+1] {
++					good = append(good, r)
++				}
++			}
++		}
++		var word []rune
++		for _, r := range good {
++			if strings.ContainsRune(alnum, r) {
++				word = append(word, r)
++			}
++		}
++		if len(word) > 0 {
++			good = word
++		}
++		if len(good) == 0 {
++			good = []rune{re.Rune[0]}
++		}
++		b.WriteRune(good[rng.Intn(len(good))])
++	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
++		b.WriteByte(alnum[rng.Intn(len(alnum))])
++	case syntax.OpStar:
++		repeat(0, -1)
++	case syntax.OpPlus:
++		repeat(1, -1)
++	case syntax.OpQuest:
++		repeat(0, 1)
++	case syntax.OpRepeat:
++		repeat(re.Min, re.Max)
++	case syntax.OpAlternate:
++		sample(rng, re.Sub[rng.Intn(len(re.Sub))], b)
++	case syntax.OpConcat, syntax.OpCapture:
++		for _, sub := range re.Sub {
++			sample(rng, sub, b)
++		}
++	}
++}
++
++// TestScanParityEveryRule plants strings generated from every default rule's
++// own regex in new and old messages.
++func TestScanParityEveryRule(t *testing.T) {
++	p := newPair(t)
++	rules := p.full.detector.Config.Rules
++	var ids []string
++	for id, r := range rules {
++		if r.Regex != nil && r.Path == nil {
++			ids = append(ids, id)
++		}
++	}
++	sort.Strings(ids)
++	rng := rand.New(rand.NewSource(23))
++	found := map[string]bool{}
++	for start := 0; start < len(ids); start += 8 {
++		group := ids[start:min(start+8, len(ids))]
++		c := newConversation(rng, []string{"no secret here"})
++		for turn := 0; turn < 4; turn++ {
++			var extra strings.Builder
++			for _, id := range group {
++				re, err := syntax.Parse(rules[id].Regex.String(), syntax.Perl)
++				if err != nil {
++					t.Fatal(err)
++				}
++				keyword := ""
++				if k := rules[id].Keywords; len(k) > 0 {
++					keyword = k[rng.Intn(len(k))]
++				}
++				extra.WriteString("\n" + keyword + " ")
++				sample(rng, re, &extra)
++				extra.WriteString("\n")
++			}
++			texts := c.turn(rng, []string{"some ordinary text"}, []string{"no secret here"}, extra.String())
++			texts = append(texts, extra.String()) // and unescaped, outside the body
++			for _, v := range p.check(t, fmt.Sprintf("%v turn %d", group, turn), texts) {
++				if m := markerRule.FindStringSubmatch(v); m != nil {
++					found[m[1]] = true
++				}
++			}
++		}
++	}
++	if p.cached.scan.fallbacks != 0 {
++		t.Fatalf("%d rows fell back to a whole-row scan", p.cached.scan.fallbacks)
++	}
++	t.Logf("%d of %d rules matched their sample", len(found), len(ids))
++	if len(found) < len(ids)*3/4 {
++		t.Fatalf("only %d of %d rules matched their sample", len(found), len(ids))
++	}
++}
+diff --git a/plugins/clickhouse-sink/redact/scan_test.go b/plugins/clickhouse-sink/redact/scan_test.go
+new file mode 100644
+index 0000000..4b134cb
+--- /dev/null
++++ b/plugins/clickhouse-sink/redact/scan_test.go
+@@ -0,0 +1,768 @@
++package redact
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"math/rand"
++	"os"
++	"path/filepath"
++	"reflect"
++	"regexp/syntax"
++	"runtime"
++	"sort"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/zricethezav/gitleaks/v8/config"
++	"github.com/zricethezav/gitleaks/v8/detect"
++	gregexp "github.com/zricethezav/gitleaks/v8/regexp"
++)
++
++// sourceText returns about n bytes of Go source from GOROOT: real code and
++// comments full of "key", "token", "secret" and "password".
++func sourceText(n int) []string {
++	var parts []string
++	total := 0
++	root := filepath.Join(runtime.GOROOT(), "src")
++	_ = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
++		if total >= n || err != nil || info.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
++			return nil
++		}
++		raw, errRead := os.ReadFile(p)
++		if errRead != nil {
++			return nil
++		}
++		if len(raw) > 30000 {
++			raw = raw[:30000]
++		}
++		parts = append(parts, string(raw))
++		total += len(raw)
++		return nil
++	})
++	return parts
++}
++
++var alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
++
++func randStr(rng *rand.Rand, n int, alphabet string) string {
++	b := make([]byte, n)
++	for i := range b {
++		b[i] = alphabet[rng.Intn(len(alphabet))]
++	}
++	return string(b)
++}
++
++// plants are secrets of many shapes, chosen to hit local, unprovable and
++// whole-row rules.
++func plants(rng *rand.Rand) []string {
++	hex := "0123456789abcdef"
++	upper := "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
++	return []string{
++		"export AWS_ACCESS_KEY_ID=AKIA" + randStr(rng, 16, upper),
++		"token: ghp_" + randStr(rng, 36, alnum),
++		`stripe_key = "sk_live_` + randStr(rng, 32, alnum) + `"`,
++		"SLACK_BOT=xoxb-123456789012-1234567890123-" + randStr(rng, 24, alnum),
++		"-----BEGIN RSA PRIVATE KEY-----\n" + randStr(rng, 64, alnum) + "\n" + randStr(rng, 64, alnum) + "\n-----END RSA PRIVATE KEY-----",
++		`password = "` + randStr(rng, 22, alnum) + `"`,
++		"ANTHROPIC_API_KEY=sk-ant-api03-" + randStr(rng, 93, alnum) + "AA",
++		"curl -H 'Authorization: Bearer " + randStr(rng, 40, alnum) + "' https://api.example.com/v1",
++		"kind: Secret\ndata:\n  password: " + randStr(rng, 24, alnum) + "==",
++		"pat" + randStr(rng, 14, alnum) + "." + randStr(rng, 64, hex),
++		"discord_client_secret = '" + randStr(rng, 32, alnum) + "'",
++		`{"api_key": "` + randStr(rng, 30, alnum) + `"}`,
++		"auth_token=" + randStr(rng, 40, alnum) + ";",
++		"glpat-" + randStr(rng, 20, alnum),
++		"sentry_token = " + randStr(rng, 64, hex),
++	}
++}
++
++type block map[string]any
++type message struct {
++	Role    string  `json:"role"`
++	Content []block `json:"content"`
++}
++
++func marshal(v any) string {
++	var b bytes.Buffer
++	enc := json.NewEncoder(&b)
++	enc.SetEscapeHTML(false)
++	if err := enc.Encode(v); err != nil {
++		panic(err)
++	}
++	return strings.TrimSuffix(b.String(), "\n")
++}
++
++// conversation is an agent session: a fixed system prompt and tools, and a
++// message list that grows every turn.
++type conversation struct {
++	system []block
++	tools  []block
++	msgs   []message
++}
++
++func (c *conversation) body() string {
++	// Claude Code moves its cache breakpoint to the latest message.
++	msgs := make([]message, len(c.msgs))
++	copy(msgs, c.msgs)
++	if n := len(msgs); n > 0 {
++		last := msgs[n-1]
++		content := append([]block(nil), last.Content...)
++		b := block{}
++		for k, v := range content[len(content)-1] {
++			b[k] = v
++		}
++		b["cache_control"] = map[string]string{"type": "ephemeral"}
++		content[len(content)-1] = b
++		msgs[n-1] = message{Role: last.Role, Content: content}
++	}
++	return marshal(map[string]any{"model": "claude-opus-4", "max_tokens": 32000, "stream": true,
++		"system": c.system, "tools": c.tools, "messages": msgs})
++}
++
++func newConversation(rng *rand.Rand, secrets []string) *conversation {
++	c := &conversation{system: []block{
++		{"type": "text", "text": "You are Claude Code. " + strings.Repeat("Never print a password or API key. ", 50)},
++		{"type": "text", "text": "Environment: " + secrets[rng.Intn(len(secrets))]},
++	}}
++	for i := 0; i < 20; i++ {
++		desc := strings.Repeat("Use this tool to run commands; pass an auth token only via env. ", 10)
++		if i == 7 {
++			desc += secrets[rng.Intn(len(secrets))]
++		}
++		c.tools = append(c.tools, block{"name": fmt.Sprintf("Tool%d", i), "description": desc,
++			"input_schema": map[string]any{"type": "object", "properties": map[string]any{"command": map[string]string{"type": "string"}}}})
++	}
++	return c
++}
++
++// turn appends one exchange and returns the row texts the collector would
++// redact: request body, response body, then the stream chunks.
++func (c *conversation) turn(rng *rand.Rand, src []string, secrets []string, extra string) []string {
++	text := src[rng.Intn(len(src))]
++	if rng.Intn(3) == 0 {
++		cut := rng.Intn(len(text))
++		text = text[:cut] + "\n" + secrets[rng.Intn(len(secrets))] + "\n" + text[cut:]
++	}
++	text += extra
++	id := fmt.Sprintf("toolu_%024d", len(c.msgs))
++	c.msgs = append(c.msgs,
++		message{Role: "user", Content: []block{{"type": "tool_result", "tool_use_id": id, "content": text}}})
++	reply := "Looking at the file, the function handles the key and token cases."
++	if rng.Intn(4) == 0 {
++		reply += " Found: " + secrets[rng.Intn(len(secrets))]
++	}
++	c.msgs = append(c.msgs, message{Role: "assistant", Content: []block{{"type": "text", "text": reply}}})
++	var chunks []string
++	for i := 0; i < len(reply); i += 7 {
++		end := min(i+7, len(reply))
++		chunks = append(chunks, "event: content_block_delta\ndata: "+marshal(map[string]any{"type": "content_block_delta",
++			"delta": map[string]string{"type": "text_delta", "text": reply[i:end]}})+"\n\n")
++	}
++	resp := marshal(map[string]any{"content": []block{{"type": "text", "text": reply}}})
++	return append([]string{c.body(), resp, "claude-opus-4", "/v1/messages"}, chunks...)
++}
++
++// pair is a cached redactor and a reference one that scans every row whole.
++type pair struct{ cached, full *Redactor }
++
++func newPair(t testing.TB) pair {
++	t.Helper()
++	dir := t.TempDir()
++	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(`{"access_token":"known-token-0123456789abcdef"}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	var p pair
++	for _, r := range []**Redactor{&p.cached, &p.full} {
++		red, err := New()
++		if err != nil {
++			t.Fatal(err)
++		}
++		red.Configure([]string{dir}, nil)
++		*r = red
++	}
++	p.full.scan.plan = nil
++	if p.cached.scan.plan == nil {
++		t.Fatal("default gitleaks config is not cacheable")
++	}
++	return p
++}
++
++// redactAll mirrors redactRequest: one replacer per row, applied to each text.
++func redactAll(r *Redactor, texts []string) (map[string]string, []string, int, []string) {
++	rep := r.NewReplacer(texts)
++	res := NewResult()
++	out := make([]string, len(texts))
++	for i, s := range texts {
++		out[i] = rep.Apply(s, res)
++	}
++	return rep.pairs, out, res.Count, res.Rules()
++}
++
++// check fails unless both redactors produce byte-identical output for texts.
++func (p pair) check(t *testing.T, name string, texts []string) map[string]string {
++	t.Helper()
++	wantPairs, want, wantN, wantRules := redactAll(p.full, texts)
++	gotPairs, got, gotN, gotRules := redactAll(p.cached, texts)
++	if !reflect.DeepEqual(gotPairs, wantPairs) {
++		var missing, extra []string
++		for k, v := range wantPairs {
++			if gotPairs[k] != v {
++				missing = append(missing, v+" "+k)
++			}
++		}
++		for k, v := range gotPairs {
++			if wantPairs[k] != v {
++				extra = append(extra, v+" "+k)
++			}
++		}
++		t.Fatalf("%s: replacements differ\nmissing: %q\nextra: %q", name, missing, extra)
++	}
++	for i := range want {
++		if got[i] != want[i] {
++			t.Fatalf("%s: text %d differs", name, i)
++		}
++	}
++	if gotN != wantN || !reflect.DeepEqual(gotRules, wantRules) {
++		t.Fatalf("%s: result %d %v, want %d %v", name, gotN, gotRules, wantN, wantRules)
++	}
++	return wantPairs
++}
++
++// TestScanParityConversations replays multi-turn sessions with secrets in
++// new and old messages, tool results, the system prompt, tools, responses
++// and stream chunks, and secrets spanning two messages. Every turn must
++// redact byte-for-byte like a whole-row scan.
++func TestScanParityConversations(t *testing.T) {
++	src := sourceText(1 << 20)
++	p := newPair(t)
++	rules := map[string]bool{}
++	for seed := int64(1); seed <= 3; seed++ {
++		rng := rand.New(rand.NewSource(seed))
++		secrets := plants(rng)
++		c := newConversation(rng, secrets)
++		for turn := 0; turn < 40; turn++ {
++			extra := ""
++			switch turn {
++			case 2: // generic-rule secrets in what become old messages
++				extra = "\nauth_token=" + randStr(rng, 32, alnum) + ";\n"
++			case 3: // an airtable token before its keyword appears
++				extra = "\n" + secrets[9] + "\n"
++			case 5: // a private key split across two messages
++				extra = "\n-----BEGIN OPENSSH PRIVATE KEY-----\n" + randStr(rng, 70, alnum)
++			case 6:
++				extra = randStr(rng, 70, alnum) + "\n-----END OPENSSH PRIVATE KEY-----\n"
++			case 9: // curl in one message, its header in the next
++				extra = "\nrun: curl https://api.example.com/v1/items \\"
++			case 10:
++				extra = " -H 'Authorization: Bearer " + randStr(rng, 40, alnum) + "'\n"
++			case 13: // the airtable keyword arrives long after its token
++				extra = "\nconfigure airtable later\n"
++			case 17: // a line allowlist and gitleaks:allow elsewhere in the row
++				extra = "\nimport { readFile } from 'node:fs'\n"
++			case 18:
++				extra = "\nclient_secret: " + randStr(rng, 28, alnum) + "\n"
++			case 21:
++				extra = "\n// gitleaks:allow\n"
++			case 25: // the same value, once under a specific rule, once generic
++				extra = "\nsecret_value = " + secrets[2][len(`stripe_key = "`):len(secrets[2])-1] + "\n"
++			}
++			texts := c.turn(rng, src, secrets, extra)
++			for _, v := range p.check(t, fmt.Sprintf("seed %d turn %d", seed, turn), texts) {
++				if m := markerRule.FindStringSubmatch(v); m != nil {
++					rules[m[1]] = true
++				}
++			}
++		}
++	}
++	if p.cached.scan.fallbacks != 0 {
++		t.Fatalf("%d rows fell back to a whole-row scan", p.cached.scan.fallbacks)
++	}
++	hits, misses := p.cached.scan.cache.counts()
++	if hits < 10*misses {
++		t.Fatalf("cache hits %d, misses %d: later turns should mostly hit", hits, misses)
++	}
++	var names []string
++	for r := range rules {
++		names = append(names, r)
++	}
++	sort.Strings(names)
++	t.Logf("rules redacted: %v; cache hits %d misses %d", names, hits, misses)
++	for _, want := range []string{"aws-access-token", "generic-api-key", "private-key", "curl-auth-header", "airtable-personnal-access-token", RuleKnown} {
++		if !rules[want] {
++			t.Errorf("corpus never exercised %s", want)
++		}
++	}
++}
++
++// TestScanParityShapes covers bodies that are not compact agent requests.
++func TestScanParityShapes(t *testing.T) {
++	p := newPair(t)
++	rng := rand.New(rand.NewSource(7))
++	secrets := plants(rng)
++	src := sourceText(200 << 10)
++	c := newConversation(rng, secrets)
++	var texts []string
++	for i := 0; i < 8; i++ {
++		texts = c.turn(rng, src, secrets, "\n"+secrets[i]+"\n")
++	}
++	body := texts[0]
++	var v any
++	if err := json.Unmarshal([]byte(body), &v); err != nil {
++		t.Fatal(err)
++	}
++	pretty, _ := json.MarshalIndent(v, "", "  ")
++	spaced := spaceSeparators(body)
++	shapes := map[string]string{
++		"compact":     body,
++		"pretty":      string(pretty),
++		"spaced":      spaced,
++		"truncated":   body[:len(body)/2],
++		"not json":    strings.Join(secrets, "\n"),
++		"array":       "[" + body + "," + body + "]",
++		"empty":       "",
++		"trailing":    body + " trailing garbage " + secrets[0],
++		"mixed array": `{"messages":["` + secrets[6] + `",{"role":"user","content":"` + strings.Repeat("x", 80) + secrets[1] + `"},42,{"x":"` + strings.Repeat("y", 80) + `"}]}`,
++	}
++	for name, b := range shapes {
++		rows := append([]string{b}, texts[1:]...)
++		p.check(t, name, rows)
++		p.check(t, name+" alone", []string{b})
++	}
++	if len(splitPieces(spaced)) == 0 {
++		t.Fatal(`", " separators should still split into pieces`)
++	}
++	if len(splitPieces(string(pretty))) != 0 {
++		t.Fatal("pieces with newlines must not be cached")
++	}
++}
++
++// spaceSeparators rewrites compact JSON with Python's ", " and ": ".
++func spaceSeparators(s string) string {
++	var b strings.Builder
++	inString, escaped := false, false
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		b.WriteByte(c)
++		switch {
++		case inString && escaped:
++			escaped = false
++		case inString && c == '\\':
++			escaped = true
++		case c == '"':
++			inString = !inString
++		case !inString && (c == ',' || c == ':'):
++			b.WriteByte(' ')
++		}
++	}
++	return b.String()
++}
++
++// TestScanEdgeContexts plants each secret at the start and end of pieces and
++// next to separators.
++func TestScanEdgeContexts(t *testing.T) {
++	p := newPair(t)
++	rng := rand.New(rand.NewSource(11))
++	secrets := plants(rng)
++	for i, s := range secrets {
++		pad := strings.Repeat("z", 70)
++		for _, body := range []string{
++			marshal(map[string]any{"messages": []block{{"t": s + pad}, {"t": pad + s}}}),
++			`{"messages":[{"t":"` + pad + `"},` + marshal(block{"t": s}) + `],"x":"` + s + `"}`,
++			`{"messages":[` + marshal(block{"t": pad + s}) + `,` + marshal(block{"t": s + pad}) + `]}`,
++		} {
++			p.check(t, fmt.Sprintf("secret %d", i), []string{body, s})
++		}
++	}
++}
++
++func TestScanConcurrent(t *testing.T) {
++	p := newPair(t)
++	src := sourceText(300 << 10)
++	var rows [][]string
++	for seed := int64(1); seed <= 4; seed++ {
++		rng := rand.New(rand.NewSource(seed))
++		secrets := plants(rng)
++		c := newConversation(rng, secrets)
++		for turn := 0; turn < 6; turn++ {
++			rows = append(rows, c.turn(rng, src, secrets, ""))
++		}
++	}
++	want := make([]map[string]string, len(rows))
++	for i, r := range rows {
++		want[i], _, _, _ = redactAll(p.full, r)
++	}
++	var wg sync.WaitGroup
++	errs := make(chan string, 64)
++	for g := 0; g < 4; g++ {
++		wg.Add(1)
++		go func(g int) {
++			defer wg.Done()
++			for k := range rows {
++				i := (k + g*5) % len(rows)
++				got, _, _, _ := redactAll(p.cached, rows[i])
++				if !reflect.DeepEqual(got, want[i]) {
++					errs <- fmt.Sprintf("row %d differs", i)
++				}
++			}
++		}(g)
++	}
++	wg.Wait()
++	close(errs)
++	for e := range errs {
++		t.Error(e)
++	}
++}
++
++func TestPieceCacheBound(t *testing.T) {
++	c := newPieceCache(100 * entryOverhead)
++	key := func(i int) pieceKey { return pieceKey{byte(i), byte(i >> 8)} }
++	for i := 0; i < 1000; i++ {
++		c.put(key(i), &pieceEntry{})
++		if _, b := c.stats(); b > 100*entryOverhead {
++			t.Fatalf("cache holds %d bytes, bound %d", b, 100*entryOverhead)
++		}
++	}
++	if n, _ := c.stats(); n != 100 {
++		t.Fatalf("cache holds %d entries, want 100", n)
++	}
++	if c.get(key(0)) != nil || c.get(key(999)) == nil {
++		t.Fatal("least recently used entries should go first")
++	}
++	c.get(key(900)) // refresh, then push 99 more: 900 must survive
++	for i := 1000; i < 1099; i++ {
++		c.put(key(i), &pieceEntry{})
++	}
++	if c.get(key(900)) == nil || c.get(key(901)) != nil {
++		t.Fatal("a recently read entry should outlive older ones")
++	}
++	big := &pieceEntry{findings: []rawFinding{{secret: strings.Repeat("s", 100*entryOverhead)}}}
++	c.put(key(5000), big)
++	if c.get(key(5000)) != nil {
++		t.Fatal("an entry over an eighth of the budget must not be cached")
++	}
++	if _, b := c.stats(); b > 100*entryOverhead {
++		t.Fatalf("cache holds %d bytes after an oversized put", b)
++	}
++}
++
++// TestScanFallback: rows without cacheable pieces never touch the cache.
++func TestScanFallback(t *testing.T) {
++	p := newPair(t)
++	rng := rand.New(rand.NewSource(3))
++	secrets := plants(rng)
++	for _, body := range []string{strings.Join(secrets, "\n"), "[1,2,3]", `{"a":"b"}`, `{"messages":[` + strings.Repeat(`{"a":1},`, 50) + `{}]}`} {
++		p.check(t, body[:min(len(body), 20)], []string{body, secrets[0]})
++	}
++	if n, _ := p.cached.scan.cache.stats(); n != 0 {
++		t.Fatalf("%d entries cached for rows without pieces", n)
++	}
++}
++
++// TestScanKeyedByConfig: a different rule set gives different cache keys,
++// so a piece's findings are never reused under other rules.
++func TestScanKeyedByConfig(t *testing.T) {
++	a, err := New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	piece := `{"role":"user","content":"hello"}`
++	if a.scan.plan.key(piece) != b.scan.plan.key(piece) {
++		t.Fatal("the same config must give the same key")
++	}
++	cfg := b.detector.Config
++	cfg.Rules = maps(cfg.Rules)
++	delete(cfg.Rules, "generic-api-key")
++	b.detector.Config = cfg
++	if newPlan(b.detector).key(piece) == a.scan.plan.key(piece) {
++		t.Fatal("a changed rule set must change the key")
++	}
++}
++
++func maps[K comparable, V any](m map[K]V) map[K]V {
++	out := make(map[K]V, len(m))
++	for k, v := range m {
++		out[k] = v
++	}
++	return out
++}
++
++// TestPlanClassification pins how the default rules are scanned.
++func TestPlanClassification(t *testing.T) {
++	r, err := New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := r.scan.plan
++	kind := func(id string) string {
++		i, ok := p.byID[id]
++		if !ok {
++			return "inert"
++		}
++		switch pr := p.rules[i]; {
++		case pr.kind == kindWhole:
++			return "whole"
++		case pr.ubit != 0:
++			return "unprovable"
++		}
++		return "local"
++	}
++	for id, want := range map[string]string{
++		"aws-access-token":                "local",
++		"github-pat":                      "local",
++		"generic-api-key":                 "unprovable", // (?i)secret also matches "ſecret"
++		"airtable-personnal-access-token": "unprovable", // regex never contains "airtable"
++		"private-key":                     "whole",
++		"curl-auth-header":                "whole",
++		"kubernetes-secret-yaml":          "inert", // needs a .yaml path
++		"openshift-user-token":            "local",
++		"slack-webhook-url":               "unprovable", // each "." in hooks.slack.com is any char
++		"pkcs12-file":                     "inert",
++	} {
++		if got := kind(id); got != want {
++			t.Errorf("%s: %s, want %s", id, got, want)
++		}
++	}
++	counts := map[string][]string{}
++	for id := range r.detector.Config.Rules {
++		counts[kind(id)] = append(counts[kind(id)], id)
++	}
++	for k, ids := range counts {
++		sort.Strings(ids)
++		if k == "local" {
++			t.Logf("%s: %d", k, len(ids))
++		} else {
++			t.Logf("%s: %d %v", k, len(ids), ids)
++		}
++	}
++	generic := p.rules[p.byID["generic-api-key"]]
++	if len(generic.lineLists) == 0 {
++		t.Error("generic-api-key's line allowlist must be re-checked per row")
++	}
++	for _, id := range []string{"curl-auth-header", "curl-auth-user", "private-key"} {
++		if p.rules[p.byID[id]].may == nil {
++			t.Errorf("%s has no factors, so it scans every row", id)
++		}
++	}
++	if p.listMay[generic.lineLists[0]] == nil {
++		t.Error("the import/mount line allowlist has no factors")
++	}
++	for _, f := range p.factors {
++		t.Logf("factor %s", f)
++	}
++}
++
++func TestLocalRegex(t *testing.T) {
++	for re, want := range map[string]bool{
++		`ghp_[0-9a-zA-Z]{36}`:               true,
++		`(?i)token[=:]\s*([\w.-]{10,})`:     true,
++		`hooks.slack.com/[A-Za-z0-9]+`:      true, // one wildcard cannot make two boundary chars
++		`\b(sha256~[\w-]{43})(?:[^\w-]|\z)`: true,
++		`[\s\S]{8,}`:                        false,
++		`.{8,}`:                             false,
++		`a[^"]+b`:                           false,
++		`x\},y`:                             false,
++		`(?i)X\[\{`:                         false,
++		`[,\]]\}`:                           true,
++	} {
++		parsed, err := syntax.Parse(re, syntax.Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := localRegex(parsed); got != want {
++			t.Errorf("localRegex(%q) = %v, want %v", re, got, want)
++		}
++	}
++}
++
++func TestMustHaveKeyword(t *testing.T) {
++	for _, tc := range []struct {
++		re   string
++		kw   []string
++		want bool
++	}{
++		{`ghp_[0-9a-zA-Z]{36}`, []string{"ghp_"}, true},
++		{`(?:A3T[A-Z0-9]|AKIA|ASIA)[A-Z2-7]{16}`, []string{"a3t", "akia", "asia"}, true},
++		{`passw(?:or)?d=`, []string{"passwd", "password"}, true},
++		{`(?i)passw(?:or)?d=`, []string{"passwd", "password"}, false},
++		{`(?i)secret=`, []string{"secret"}, false}, // ſecret lowercases to itself
++		{`(?i)token=`, []string{"token"}, true},    // the Kelvin sign lowercases to k
++		{`pat[a-z]{14}`, []string{"airtable"}, false},
++		{`(?:foo)?bar`, []string{"foo"}, false},
++	} {
++		parsed, err := syntax.Parse(tc.re, syntax.Perl)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := mustHaveKeyword(parsed, tc.kw); got != tc.want {
++			t.Errorf("mustHaveKeyword(%q, %v) = %v, want %v", tc.re, tc.kw, got, tc.want)
++		}
++	}
++}
++
++func TestLineOfMatchesGitleaks(t *testing.T) {
++	r, err := New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	secret := "ghp_" + randStr(rand.New(rand.NewSource(1)), 36, alnum)
++	for _, raw := range []string{
++		secret,
++		"x\n" + secret,
++		secret + "\ny",
++		"a\nb\n" + secret + "\r\nc",
++		"a\n" + secret + " tail",
++		"\n\n" + secret + "\n",
++	} {
++		fs := r.detector.DetectString(raw)
++		if len(fs) != 1 {
++			t.Fatalf("%q: %d findings", raw, len(fs))
++		}
++		start := strings.Index(raw, secret)
++		line, sli, eli := lineOf(raw, newlines(raw), start, start+len(fs[0].Match))
++		if line != fs[0].StartLine || raw[sli:eli] != fs[0].Line {
++			t.Errorf("%q: line %d %q, gitleaks %d %q", raw, line, raw[sli:eli], fs[0].StartLine, fs[0].Line)
++		}
++	}
++}
++
++// customPair returns a cached and a whole-row redactor using only rules.
++func customPair(t *testing.T, rules ...config.Rule) pair {
++	t.Helper()
++	cfg := config.Config{Rules: map[string]config.Rule{}, Keywords: map[string]struct{}{}}
++	for _, r := range rules {
++		cfg.Rules[r.RuleID] = r
++		for _, k := range r.Keywords {
++			cfg.Keywords[k] = struct{}{}
++		}
++	}
++	var p pair
++	for _, out := range []**Redactor{&p.cached, &p.full} {
++		r, err := New()
++		if err != nil {
++			t.Fatal(err)
++		}
++		r.detector = detect.NewDetector(cfg)
++		r.scan = newScanner(r.detector)
++		*out = r
++	}
++	p.full.scan.plan = nil
++	if p.cached.scan.plan == nil {
++		t.Fatal("custom config should be cacheable")
++	}
++	return p
++}
++
++// TestScanPieceNeighbours: a piece is cached only between the separators
++// the locality analysis assumes. A rule matching "}{" is local, so two
++// elements without a comma between them must not be cached apart.
++func TestScanPieceNeighbours(t *testing.T) {
++	p := customPair(t, config.Rule{RuleID: "brace-pair", Regex: gregexp.MustCompile(`\}\{"zzz([a-z]{10})`)})
++	if p.cached.scan.plan.rules[0].kind != kindLocal {
++		t.Fatal("brace-pair should be local")
++	}
++	pad := strings.Repeat("q", 80)
++	for _, body := range []string{
++		`{"messages":[{"a":"` + pad + `"}{"zzzabcdefghij":"` + pad + `"}]}`,
++		`{"messages":[{"a":"` + pad + `"},{"zzzabcdefghij":"` + pad + `"}]}`,
++		`{"messages":[{"a":"` + pad + `"}x{"zzzabcdefghij":"` + pad + `"}]}`,
++	} {
++		p.check(t, body[30:40], []string{body})
++	}
++	if got := p.full.NewReplacer([]string{`{"messages":[{"a":"` + pad + `"}{"zzzabcdefghij":"` + pad + `"}]}`}).pairs; len(got) == 0 {
++		t.Fatal("the reference should find the brace-pair secret")
++	}
++}
++
++// TestWholeRuleMatchesGitleaks compares the detectRule mirror used for
++// whole-row rules with gitleaks itself, rule by rule.
++func TestWholeRuleMatchesGitleaks(t *testing.T) {
++	r, err := New()
++	if err != nil {
++		t.Fatal(err)
++	}
++	rng := rand.New(rand.NewSource(5))
++	key := func() string {
++		return "-----BEGIN RSA PRIVATE KEY-----\n" + randStr(rng, 64, alnum) + "\n" + randStr(rng, 40, alnum) + "\n-----END RSA PRIVATE KEY-----"
++	}
++	tok := func() string { return randStr(rng, 40, alnum) }
++	texts := []string{
++		key(),
++		"a\n" + key() + "\nb " + key(),
++		strings.ReplaceAll(key(), "\n", `\n`) + ` "x" ` + strings.ReplaceAll(key(), "\n", `\n`),
++		key() + " // gitleaks:allow",
++		"x\r\n" + key() + "\r\n",
++		"-----BEGIN EC PRIVATE KEY-----\nshort\n-----END EC PRIVATE KEY-----",
++		"curl -H 'Authorization: Bearer " + tok() + "' https://x.example",
++		"curl https://x.example \\\n  -H \"X-API-Key: " + tok() + "\"",
++		"curl --header 'Authorization: Basic " + tok() + "=' https://x",
++		"curl -u admin:" + tok() + " https://x",
++		"curl -u 'user:" + tok() + "' https://x\ncurl -u \"" + tok() + ":" + tok() + "\" https://y",
++		"curl -H 'Authorization: Bearer $TOKEN' https://x",
++		"curl -H 'Authorization: Bearer " + tok() + "' https://x # gitleaks:allow",
++		"curl https://a\n\n\n\n\n\n\n -H 'Authorization: Bearer " + tok() + "'",
++	}
++	p := r.scan.plan
++	total := map[string]int{}
++	for i := range p.rules {
++		pr := &p.rules[i]
++		if pr.kind != kindWhole {
++			continue
++		}
++		cfg := r.detector.Config
++		cfg.Rules = map[string]config.Rule{pr.id: pr.rule}
++		d := detect.NewDetector(cfg)
++		for _, text := range texts {
++			var want []string
++			for _, f := range d.DetectString(text) {
++				if len(f.Secret) >= 8 {
++					want = append(want, fmt.Sprintf("%s|%s|%d|%v", f.RuleID, f.Secret, f.StartLine, isIdentifierMatch(f.Match)))
++				}
++			}
++			var got []string
++			for _, f := range r.scan.wholeRule(pr, &rowCtx{plan: p, joined: text, memo: map[lineCheck]bool{}, factors: ^uint64(0)}, newlines(text)) {
++				got = append(got, fmt.Sprintf("%s|%s|%d|%v", f.rule, f.secret, f.startLine, f.identifier))
++			}
++			sort.Strings(want)
++			sort.Strings(got)
++			if !reflect.DeepEqual(got, want) {
++				t.Errorf("%s on %q:\n got %q\nwant %q", pr.id, text, got, want)
++			}
++			total[pr.id] += len(want)
++		}
++	}
++	t.Logf("findings per rule: %v", total)
++	for id, n := range total {
++		if n < 2 {
++			t.Errorf("%s: only %d findings; the texts do not exercise it", id, n)
++		}
++	}
++}
++
++// TestScanSecretsOutsidePieces: secrets that only occur in the text between
++// pieces (response, chunks, metadata) while the pieces are all cached.
++func TestScanSecretsOutsidePieces(t *testing.T) {
++	p := newPair(t)
++	rng := rand.New(rand.NewSource(9))
++	secrets := plants(rng)
++	clean := []string{"nothing to see here, just a long harmless sentence"}
++	src := sourceText(200 << 10)
++	c := newConversation(rng, clean)
++	for i := 0; i < 5; i++ {
++		c.turn(rng, src, clean, "")
++	}
++	for i, s := range secrets {
++		texts := c.turn(rng, src, clean, "")
++		texts[1] = "reply text " + s
++		texts = append(texts, "header value "+secrets[(i+4)%len(secrets)])
++		pairs := p.check(t, fmt.Sprintf("secret %d outside pieces", i), texts)
++		if len(pairs) <= 1 { // the known token is always there
++			t.Errorf("secret %d: the reference found nothing", i)
++		}
 +	}
 +}
 diff --git a/plugins/clickhouse-sink/redact_fields_test.go b/plugins/clickhouse-sink/redact_fields_test.go
