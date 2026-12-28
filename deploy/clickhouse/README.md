@@ -183,7 +183,8 @@ metadata.
 - gitleaks findings are cached per piece (`redact/scan.go`): each
   single-line top-level JSON array element of 64+ bytes (a message, system
   block or tool) is scanned once, and its findings are kept in a 16 MiB LRU
-  keyed by its SHA-256 and the gitleaks config (no text is kept). A later
+  keyed by its SHA-256 and the gitleaks config. The message text is not
+  kept; the secrets found in it are, in memory only. A later
   turn scans only new pieces plus the text around them, so the next turn of
   a 2 MB conversation takes ~0.08 s instead of ~0.7 s. Rules whose regex
   could match across a piece edge, `gitleaks:allow`, line allowlists and
