@@ -4,7 +4,7 @@ import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { runIsolatedCanary } from "../src/canary.js";
-import { readProxyOptions, writeProxyConfig } from "../src/config.js";
+import { readProxyKeys, readProxyOptions, writeProxyConfig } from "../src/config.js";
 import { login, rollback, setup, upgrade } from "../src/lifecycle.js";
 import { platformKey, resolvePaths } from "../src/paths.js";
 import { loadState } from "../src/state.js";
@@ -36,9 +36,11 @@ test("upgrade canaries a distinct build and rollback restores the exact prior bi
   await writeExecutable(second, fakeCanaryServer.replace("#!/usr/bin/env node", "#!/usr/bin/env node\n// v2"));
   await setup(paths, manifest, { binary: first, noService: true });
   const firstContents = await readFile(paths.currentBinary, "utf8");
+  const keys = await addAccessKey(paths);
 
   const result = await upgrade(paths, manifest, { binary: second });
   assert.equal(result.changed, true);
+  assert.deepEqual(await readProxyKeys(paths.proxyConfig), keys);
   assert.equal(result.canary.passed, true);
   assert.match(await readFile(paths.currentBinary, "utf8"), /\/\/ v2/);
 
@@ -65,7 +67,7 @@ test("upgrade refreshes the Claude wrapper when the proxy binary is unchanged", 
   assert.match(await readFile(paths.wrapper, "utf8"), /export ENABLE_TOOL_SEARCH=true/);
 });
 
-test("upgrade refreshes the proxy config without changing its port", { skip: process.platform === "win32" }, async (t) => {
+test("upgrade refreshes the proxy config without changing its port or access keys", { skip: process.platform === "win32" }, async (t) => {
   const root = await temporaryRoot(t);
   const paths = resolvePaths({ env: { CLIPROXY_OAUTH_HOME: root }, home: root, platform: "linux" });
   const binary = join(root, "fake-proxy");
@@ -75,6 +77,7 @@ test("upgrade refreshes the proxy config without changing its port", { skip: pro
   );
   const manifest = fixtureManifest();
   await setup(paths, manifest, { binary, noService: true, port: 19417 });
+  const keys = await addAccessKey(paths);
   const nextManifest = {
     ...manifest,
     compatibility: {
@@ -90,7 +93,17 @@ test("upgrade refreshes the proxy config without changing its port", { skip: pro
   assert.equal(result.configChanged, true);
   assert.match(config, /^port: 19417$/m);
   assert.match(config, /claude-cli\/2\.1\.999/);
+  assert.deepEqual(await readProxyKeys(paths.proxyConfig), keys);
 });
+
+// A second client gets its own key by adding a line under api-keys.
+async function addAccessKey(paths) {
+  const config = await readFile(paths.proxyConfig, "utf8");
+  await writeFile(paths.proxyConfig, config.replace(/^api-keys:\n.*\n/m, '$&  - "second-client"\n'));
+  const keys = await readProxyKeys(paths.proxyConfig);
+  assert.equal(keys.length, 2);
+  return keys;
+}
 
 test("login selects Codex or native Claude OAuth explicitly", async (t) => {
   const root = await temporaryRoot(t);

@@ -29,7 +29,7 @@ export async function connectShared(paths, manifest, connection, { fetchImpl = f
     // Mark ownership before creating a usable config, so an interrupted connection cannot start a proxy.
     await saveState(paths, { ...state, sharedProxy: true, sharedProxyUrl: url });
     await atomicWrite(paths.proxyConfig, renderProxyConfig({
-      paths, manifest, port, proxyKey, dashboard: true, managementKey, sessionAffinity: true,
+      paths, manifest, port, proxyKeys: [proxyKey], dashboard: true, managementKey, sessionAffinity: true,
     }), 0o600);
     await atomicWrite(paths.dashboardKey, `${managementKey}\n`, 0o600);
     await writeClaudeWrapper(paths);

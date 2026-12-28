@@ -5,16 +5,13 @@ import { claudeModelAliases } from "./manifest.js";
 import { atomicWrite, ensureDir, exists, randomSecret, sha256File } from "./util.js";
 
 export async function writeProxyConfig(paths, manifest, { port = 8317, ...overrides } = {}) {
-  let proxyKey = randomSecret();
-  if (await exists(paths.proxyConfig)) {
-    proxyKey = await readProxyKey(paths.proxyConfig);
-  }
+  const proxyKeys = await exists(paths.proxyConfig) ? await readProxyKeys(paths.proxyConfig) : [randomSecret()];
   const options = { ...(await readProxyOptions(paths.proxyConfig)), ...overrides };
   // A missing or changed tap pauses logging rather than blocking the proxy.
   if (options.requestLog && !options.tapPaused && !(await tapVerified(paths, manifest))) options.tapPaused = true;
-  const yaml = renderProxyConfig({ paths, manifest, port, proxyKey, ...options });
+  const yaml = renderProxyConfig({ paths, manifest, port, proxyKeys, ...options });
   await atomicWrite(paths.proxyConfig, yaml, 0o600);
-  return { proxyKey, port, requestLog: options.requestLog ? (options.tapPaused ? "paused" : "active") : "off" };
+  return { proxyKey: proxyKeys[0], port, requestLog: options.requestLog ? (options.tapPaused ? "paused" : "active") : "off" };
 }
 
 export async function tapVerified(paths, manifest) {
@@ -45,7 +42,7 @@ export async function verifyTap(paths, manifest) {
   await ensureDir(dirname(paths.tapSocket));
 }
 
-export function renderProxyConfig({ paths, manifest, port, proxyKey, dashboard = false, managementKey = "", sessionAffinity = false, strategy = "round-robin", requestLog = false, tapPaused = false, serverId }) {
+export function renderProxyConfig({ paths, manifest, port, proxyKeys, dashboard = false, managementKey = "", sessionAffinity = false, strategy = "round-robin", requestLog = false, tapPaused = false, serverId }) {
   if (dashboard && !managementKey) throw new Error("dashboard requires a management key");
   if (!["round-robin", "fill-first"].includes(strategy)) throw new Error("unsupported routing strategy");
   const claudeCodeVersion = manifest.compatibility.claudeCode.tested.at(-1);
@@ -69,7 +66,7 @@ remote-management:
 auth-dir: ${yamlString(paths.authDir)}
 
 api-keys:
-  - ${yamlString(proxyKey)}
+${proxyKeys.map((key) => `  - ${yamlString(key)}`).join("\n")}
 
 debug: false
 logging-to-file: false
@@ -119,13 +116,26 @@ plugins:
 `;
 }
 
+// Claudex's own clients use the first key.
 export async function readProxyKey(path) {
-  const text = await readFile(path, "utf8");
-  const block = text.match(/^api-keys:\s*\n((?:^[ \t]+.*\n?)*)/m)?.[1] ?? "";
-  const value = block.match(/^\s*-\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))/m);
-  const key = value?.[1] ?? value?.[2] ?? value?.[3];
-  if (!key) throw new Error(`no inbound API key found in ${path}`);
-  return key;
+  return (await readProxyKeys(path))[0];
+}
+
+// Each client may have its own key, so rewriting the config must keep them all.
+// An entry this cannot read is an error: skipping it would lock that client out.
+export async function readProxyKeys(path) {
+  const lines = (await readFile(path, "utf8")).split(/\r?\n/);
+  const start = lines.findIndex((line) => /^api-keys:\s*(?:#.*)?$/.test(line));
+  const keys = [];
+  for (const line of start < 0 ? [] : lines.slice(start + 1)) {
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+    if (/^[^\s-]/.test(line)) break;
+    const value = line.match(/^\s*-\s+("(?:[^"\\]|\\.)+"|'(?:[^']|'')+'|[^\s"'#]\S*)\s*(?:#.*)?$/)?.[1];
+    if (!value) throw new Error(`unreadable entry under api-keys in ${path}`);
+    keys.push(parseYamlScalar(value));
+  }
+  if (keys.length === 0) throw new Error(`no inbound API key found in ${path}`);
+  return keys;
 }
 
 export async function readProxySummary(path) {
