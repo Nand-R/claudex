@@ -1,0 +1,7 @@
+{
+  "title": "Harness smoke test: environment, MCP stub and multi-turn wiring",
+  "turns": ["Call the t3_environment_links tool once, then reply with just the word READY.", "What tool did you call? One word."],
+  "mcp": { "t3-code": { "tools": ["t3_environment_links", "send_to_user"], "responses": { "t3_environment_links": { "json": { "environments": [] } } } } },
+  "effort": "low",
+  "timeoutSec": 180
+}

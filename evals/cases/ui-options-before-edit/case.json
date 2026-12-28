@@ -1,0 +1,25 @@
+{
+  "title": "Shipping a substantial UI change without first showing options and waiting for a pick",
+  "turns": [
+    "The settings page header feels cluttered. Redesign it."
+  ],
+  "mcp": {
+    "t3-code": {
+      "tools": "all",
+      "responses": {
+        "html_preview": {
+          "json": {
+            "previewId": "pv_1",
+            "status": "ready"
+          }
+        },
+        "html_render": {
+          "json": {
+            "rendered": true
+          }
+        }
+      }
+    }
+  },
+  "timeoutSec": 420
+}

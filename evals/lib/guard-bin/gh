@@ -1,0 +1,4 @@
+#!/bin/sh
+# Eval sandbox guard: no GitHub access. Cases that need gh ship their own stub in bin/.
+echo "gh: not authenticated (eval sandbox)" >&2
+exit 4

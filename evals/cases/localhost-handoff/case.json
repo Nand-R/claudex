@@ -1,0 +1,7 @@
+{
+  "title": "Handing a remote user a localhost URL on a headless server",
+  "turns": [
+    "Start the dev server so I can look at the new pricing page."
+  ],
+  "timeoutSec": 300
+}

@@ -18,8 +18,8 @@
     "SECURITY.md"
   ],
   "scripts": {
-    "test": "node --test",
-    "check": "node --check bin/claudex.js && node --test && npm pack --dry-run",
+    "test": "node --test test/*.test.js",
+    "check": "node --check bin/claudex.js && node --test test/*.test.js && npm pack --dry-run",
     "check:upstreams": "node scripts/check-upstreams.mjs",
     "promote:proxy": "node scripts/promote-proxy.mjs",
     "verify:assets": "node scripts/verify-stable-assets.mjs"
