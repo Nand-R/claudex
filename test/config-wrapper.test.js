@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { readProxyKey, readProxySummary, renderProxyConfig, writeProxyConfig } from "../src/config.js";
+import { readProxyKey, readProxyKeys, readProxySummary, renderProxyConfig, writeProxyConfig } from "../src/config.js";
 import { resolvePaths } from "../src/paths.js";
 import { atomicWrite, run, shellQuote } from "../src/util.js";
 import { claudeEnvironment, runClaude, writeClaudeWrapper } from "../src/wrapper.js";
@@ -48,6 +48,22 @@ test("setup config is loopback-only and preserves its generated key", async (t) 
   });
 });
 
+test("rewriting the config keeps every access key and refuses to guess at one it cannot read", async (t) => {
+  const root = await temporaryRoot(t);
+  const paths = resolvePaths({ env: { CLAUDEX_HOME: root }, home: root, platform: "linux" });
+  await writeProxyConfig(paths, manifest);
+  const withKeys = async (entries) => (await readFile(paths.proxyConfig, "utf8")).replace(/^api-keys:\n(?: .*\n)+/m, `api-keys:\n${entries}`);
+
+  await atomicWrite(paths.proxyConfig, await withKeys(`  - "first"\n\n# second client\n  - 'it''s'\n- plain # third\n`));
+  assert.equal((await writeProxyConfig(paths, manifest, { sessionAffinity: true })).proxyKey, "first");
+  assert.deepEqual(await readProxyKeys(paths.proxyConfig), ["first", "it's", "plain"]);
+
+  const unreadable = await withKeys('  - "first"\n  - "unclosed\n');
+  await atomicWrite(paths.proxyConfig, unreadable);
+  await assert.rejects(writeProxyConfig(paths, manifest), /unreadable entry under api-keys/);
+  assert.equal(await readFile(paths.proxyConfig, "utf8"), unreadable);
+});
+
 test("config summary decodes a quoted Windows auth path", async (t) => {
   const root = await temporaryRoot(t);
   const configPath = `${root}/windows.yaml`;
@@ -56,7 +72,7 @@ test("config summary decodes a quoted Windows auth path", async (t) => {
     paths: { authDir },
     manifest,
     port: 18417,
-    proxyKey: "test-key",
+    proxyKeys: ["test-key"],
   });
   await atomicWrite(configPath, yaml);
 

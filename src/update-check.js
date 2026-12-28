@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { readProxyKey, readProxyOptions, readProxySummary, renderProxyConfig } from "./config.js";
+import { readProxyKeys, readProxyOptions, readProxySummary, renderProxyConfig } from "./config.js";
 import { assetForPlatform } from "./manifest.js";
 import { loadState } from "./state.js";
 import { exists, sha256File } from "./util.js";
@@ -15,8 +15,8 @@ export async function checkUpdate(paths, manifest, { target } = {}) {
   let configMatchesChannel = false;
   if (await exists(paths.proxyConfig)) {
     const summary = await readProxySummary(paths.proxyConfig);
-    const proxyKey = await readProxyKey(paths.proxyConfig);
-    const expected = renderProxyConfig({ paths, manifest, port: summary.port, proxyKey, ...(await readProxyOptions(paths.proxyConfig)) });
+    const proxyKeys = await readProxyKeys(paths.proxyConfig);
+    const expected = renderProxyConfig({ paths, manifest, port: summary.port, proxyKeys, ...(await readProxyOptions(paths.proxyConfig)) });
     // Upstream removes blank lines when persisting its bcrypt management-key hash.
     const withoutBlankLines = (text) => text.split("\n").filter((line) => line.trim() !== "").join("\n");
     configMatchesChannel = withoutBlankLines(await readFile(paths.proxyConfig, "utf8")) === withoutBlankLines(expected);

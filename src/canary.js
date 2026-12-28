@@ -32,7 +32,7 @@ async function bootCanary(binary, paths, manifest, { fetchImpl, withTap = false,
   const proxyKey = randomSecret("canary");
   // Nothing listens on the canary's tap socket, so the tap just drops events.
   const canaryPaths = { ...paths, authDir, tapSocket: join(root, "tap.sock") };
-  await atomicWrite(configPath, renderProxyConfig({ paths: canaryPaths, manifest, port, proxyKey, requestLog: withTap }), 0o600);
+  await atomicWrite(configPath, renderProxyConfig({ paths: canaryPaths, manifest, port, proxyKeys: [proxyKey], requestLog: withTap }), 0o600);
 
   // The host copies plugins into TMPDIR before loading them; keep that copy owner-only.
   const child = spawn(binary, ["-config", configPath], {
