@@ -2,51 +2,51 @@
   "schemaVersion": 1,
   "channel": "stable",
   "proxy": {
-    "version": "v8.1.35",
-    "upstreamVersion": "v8.1.35",
+    "version": "v8.1.39",
+    "upstreamVersion": "v8.1.39",
     "repository": "router-for-me/CLIProxyAPI",
-    "commit": "fb3ba1e15de80ffc2465c635ce82f8e4fe70fe0d",
-    "tag": "v8.1.35",
+    "commit": "3fd0027da3ff6dd85e2f8d9e5d07a7c0e0908789",
+    "tag": "v8.1.39",
     "assets": {
       "linux-x64": {
-        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.35/CLIProxyAPI_8.1.35_linux_amd64.tar.gz",
+        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.39/CLIProxyAPI_8.1.39_linux_amd64.tar.gz",
         "compression": "tar.gz",
         "executable": "cli-proxy-api",
-        "archiveSha256": "9dfbfa57a837fbb444a4ade0ac8a654329456fd04bd3c93800aa67b480f9dbaf",
-        "archiveBytes": 30512226,
-        "sha256": "44d1ef5bc6e787d507fee62118f320ef6d8911db0b0b5b1c42a0f4d84c4a5cd2"
+        "archiveSha256": "006c1888aa6e1f7cb6f4ae362fc73671a858a39b7167fa9edabc50df5b74055b",
+        "archiveBytes": 30630323,
+        "sha256": "e84be1f99940657137b300ceb94e0bba63c2a632cd93c91933f02f09e12752c7"
       },
       "linux-arm64": {
-        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.35/CLIProxyAPI_8.1.35_linux_aarch64.tar.gz",
+        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.39/CLIProxyAPI_8.1.39_linux_aarch64.tar.gz",
         "compression": "tar.gz",
         "executable": "cli-proxy-api",
-        "archiveSha256": "060890f2d3019e700d6ca5cfa3d01eb1f48f1f918614f1c71263b47619651f90",
-        "archiveBytes": 27430673,
-        "sha256": "a1d8ff1eebdfe1abaf42f981b79a7d009ecccdd904f15ef5ac7cc4aafcd3ea40"
+        "archiveSha256": "cbfb968a0f2dcf8cd3c67f0c7e82b25edbe93a245c133fcd522889d4385ff56f",
+        "archiveBytes": 27539169,
+        "sha256": "7d1981c37ad535c2c2404cf4649cedba70108950fcf8049b9702074899356b41"
       },
       "darwin-x64": {
-        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.35/CLIProxyAPI_8.1.35_darwin_amd64.tar.gz",
+        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.39/CLIProxyAPI_8.1.39_darwin_amd64.tar.gz",
         "compression": "tar.gz",
         "executable": "cli-proxy-api",
-        "archiveSha256": "199054591ebba64c36c910b19a25f22cb6cec65acd9fece32b135c345f95dd69",
-        "archiveBytes": 30456496,
-        "sha256": "745e301d53c7bec67b76798dad0a2e5d2e4d04c59e1fe9d2bac85fa59b2beda8"
+        "archiveSha256": "df26df036aaea9a28ae29fd30496e91ce0a433c4d5b8c5341d3e3a2f12121c41",
+        "archiveBytes": 30573257,
+        "sha256": "414502ad42adac8bc5fcc784301384370d101418aee1dfaef84f873480ed7f66"
       },
       "darwin-arm64": {
-        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.35/CLIProxyAPI_8.1.35_darwin_aarch64.tar.gz",
+        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.39/CLIProxyAPI_8.1.39_darwin_aarch64.tar.gz",
         "compression": "tar.gz",
         "executable": "cli-proxy-api",
-        "archiveSha256": "0e5ecd8c327bdc2a29509b960d204d82ac0833ddef24e3e09dec38dcb0ad9671",
-        "archiveBytes": 28047947,
-        "sha256": "96f8a70d93ebcd09592d7e881d4d4d5840bd2963cb8c9d9a864406f1035efa9e"
+        "archiveSha256": "f8fbb76cb3557f8cd4fa7b0770bb327016f825a71e0accccb04e32e7d2080a90",
+        "archiveBytes": 28145885,
+        "sha256": "51bfc312155629e43b4d799b651f3ef3163310ba9b5615b41d8ae49289bbb4f7"
       },
       "win32-x64": {
-        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.35/CLIProxyAPI_8.1.35_windows_amd64.zip",
+        "url": "https://github.com/router-for-me/CLIProxyAPI/releases/download/v8.1.39/CLIProxyAPI_8.1.39_windows_amd64.zip",
         "compression": "zip",
         "executable": "cli-proxy-api.exe",
-        "archiveSha256": "1c80c1057e6a2819e9c49e95d8dfcaa0d3e7af072d3b14217ee5217b18e6a4c5",
-        "archiveBytes": 30831438,
-        "sha256": "d7903aa3de7438357dc4457a7b745acb9397eb10b6d6a1efe285c7f566ab3e68"
+        "archiveSha256": "7465b8dd894e3afb7d2a5ec91be5fb95dec8e81a2d6f65faa97884ea77eebfec",
+        "archiveBytes": 30950935,
+        "sha256": "a80e04d216cc46f8b003d2a02afa794ae7320b0f9d63c9350b5fb1a02c79fb11"
       }
     }
   },
@@ -65,6 +65,11 @@
       "upstream": "claude-opus-5-5",
       "alias": "claude-opus-5-5",
       "displayName": "Claude Opus 5.5"
+    },
+    "opus56": {
+      "upstream": "claude-opus-5-6",
+      "alias": "claude-opus-5-6",
+      "displayName": "Claude Opus 5.6"
     }
   },
   "plugins": {
@@ -79,13 +84,6 @@
     }
   },
   "compatibility": {
-    "claudeModelAliases": [
-      {
-        "name": "claude-opus-5-5",
-        "alias": "claude-opus-5-6",
-        "displayName": "Claude Opus 5.6 (compatibility route)"
-      }
-    ],
     "claudeCode": {
       "tested": [
         "2.1.226",
