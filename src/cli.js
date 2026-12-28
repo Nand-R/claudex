@@ -208,8 +208,14 @@ export async function main(argv = process.argv.slice(2), io = console) {
     const results = await integrate(paths, manifest, target, {
       path: parsed.options.path, includeHub: Boolean(parsed.options.withHub), removeHub: Boolean(parsed.options.withoutHub),
     });
+    if (results.every((result) => result.changed === false)) {
+      for (const result of results) io.log(`Already up to date: ${result.path}`);
+      return 0;
+    }
     for (const result of results) io.log(`Updated ${result.target}: ${result.path} (backup: ${result.backup})`);
-    io.log("No application was restarted; restart it when convenient.");
+    io.log(target === "t3"
+      ? "If T3 is running, it applies this now and may interrupt running Claude threads."
+      : "No application was restarted; restart it when convenient.");
     return 0;
   }
 

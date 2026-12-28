@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { writeProxyConfig } from "../src/config.js";
 import { integrate, integrateT3 } from "../src/integrations.js";
@@ -63,6 +63,41 @@ test("T3 integration restores native models, clears legacy overrides, and protec
   assert.equal(env.ENABLE_TOOL_SEARCH.value, "true");
   assert.equal(env.API_TIMEOUT_MS.value, "3000000");
   if (process.platform !== "win32") assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+});
+
+test("T3 integration keeps a current key in T3's secret store and writes nothing when up to date", async (t) => {
+  const root = await temporaryRoot(t);
+  const manifest = fixtureManifest();
+  const paths = resolvePaths({ env: { CLAUDEX_HOME: root }, home: root });
+  const { proxyKey } = await writeProxyConfig(paths, manifest);
+  const configPath = join(root, "userdata", "settings.json");
+  // File names T3 uses for claudeAgent's ANTHROPIC_AUTH_TOKEN and ANTHROPIC_API_KEY.
+  const secrets = [
+    "provider-env-Y2xhdWRlQWdlbnQ-QU5USFJPUElDX0FVVEhfVE9LRU4.bin",
+    "provider-env-Y2xhdWRlQWdlbnQ-QU5USFJPUElDX0FQSV9LRVk.bin",
+  ].map((name) => join(root, "userdata", "secrets", name));
+  await mkdir(join(root, "userdata", "secrets"), { recursive: true });
+  for (const secret of secrets) await writeFile(secret, proxyKey);
+  await writeFile(configPath, JSON.stringify({ providerInstances: { claudeAgent: { environment: [
+    { name: "ANTHROPIC_AUTH_TOKEN", value: proxyKey, sensitive: true },
+  ] } } }));
+
+  assert.equal((await integrateT3(paths, manifest, configPath)).changed, true);
+  const settled = await readFile(configPath, "utf8");
+  assert.ok(!settled.includes(proxyKey));
+  const credentials = JSON.parse(settled).providerInstances.claudeAgent.environment.filter((entry) => entry.sensitive);
+  assert.deepEqual(credentials.map(({ value, valueRedacted }) => ({ value, valueRedacted })), Array(2).fill({ value: "", valueRedacted: true }));
+
+  const backups = await readdir(join(paths.backupsDir, "userdata"));
+  assert.equal((await integrateT3(paths, manifest, configPath)).changed, false);
+  assert.equal(await readFile(configPath, "utf8"), settled);
+  assert.deepEqual(await readdir(join(paths.backupsDir, "userdata")), backups);
+
+  // A rotated key must reach T3 even though the store still holds the old one.
+  for (const secret of secrets) await writeFile(secret, "old-key");
+  await integrateT3(paths, manifest, configPath);
+  const rotated = JSON.parse(await readFile(configPath, "utf8")).providerInstances.claudeAgent.environment.filter((entry) => entry.sensitive);
+  assert.deepEqual(rotated.map(({ value, valueRedacted }) => ({ value, valueRedacted })), Array(2).fill({ value: proxyKey, valueRedacted: undefined }));
 });
 
 test("T3 integration registers compatibility aliases alongside native models", async (t) => {
